@@ -1,5 +1,5 @@
 // Living Playbook offline cache. The version changes whenever any file changes.
-const CACHE = 'living-playbook-7061c909a6';
+const CACHE = 'living-playbook-56ced16bf6';
 const FILES = [
   './',
   'index.html',
@@ -11,6 +11,7 @@ const FILES = [
   'manifest.webmanifest',
   'vendor/jspdf.umd.min.js',
   'vendor/pptxgen.bundle.js',
+  'vendor/qrcode.js',
   'fonts/barlow-condensed-latin-700-normal.woff2',
   'fonts/barlow-latin-400-normal.woff2',
   'fonts/barlow-latin-500-normal.woff2',

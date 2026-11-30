@@ -14,7 +14,7 @@ const pagesDefault = () => Object.fromEntries(Object.entries(PB.PAGES).map(([k, 
 function defaults() {
   const T = CFG.team || {};
   return { app: 'living-playbook', v: 1, team: { name: T.name || '', season: T.season || String(new Date().getFullYear() + 1), color: T.color || '#1f5fbf', logo: T.logo || null },
-    system: 'spread', terms: { pos: {}, form: {}, motion: {}, play: {} }, pages: pagesDefault(), plays: [...PB.SYSTEMS.spread.plays], cfg: {}, exp: { front: 'over', cov: 'c3', defense: true } };
+    system: 'spread', terms: { pos: {}, form: {}, motion: {}, play: {} }, pages: pagesDefault(), plays: [...PB.SYSTEMS.spread.plays], cfg: {}, film: {}, exp: { front: 'over', cov: 'c3', defense: true } };
 }
 const isHex = c => typeof c === 'string' && /^#[0-9a-f]{6}$/i.test(c);
 const str = (v, max = 4000) => (typeof v === 'string' ? v.slice(0, max) : '');
@@ -39,11 +39,265 @@ function sanitize(o) {
   for (const [k, c] of Object.entries(o.cfg || {})) if (PB.PLAYS[k] && c && PB.FORMATIONS[c.form] && PB.FRONTS[c.front] && PB.COVERAGES[c.cov])
     d.cfg[k] = { form: c.form, front: c.front, cov: c.cov, strength: c.strength === 'left' ? 'left' : 'right', outcome: ['give', 'keep', 'pitch'].includes(c.outcome) ? c.outcome : undefined };
   if (o.reps && typeof o.reps === 'object') for (const [k, v] of Object.entries(o.reps)) if (v && Number.isFinite(v.score) && Number.isFinite(v.total)) { d.reps = d.reps || {}; d.reps[k.slice(0, 20)] = { score: v.score, total: v.total, date: str(v.date, 20) }; }
+  d.film = sanitizeFilm(o.film);
   if (typeof o.playerName === 'string') d.playerName = o.playerName.slice(0, 60);
   const x = o.exp || {};
   d.exp = { front: PB.FRONTS[x.front] ? x.front : 'over', cov: PB.COVERAGES[x.cov] ? x.cov : 'c3', defense: x.defense !== false };
   return d;
 }
+/* ---------- Film ---------- */
+/* Clips live in S.film, keyed by play key or 'book:<page id>'. Each clip: { u: link, t: label, s: start sec, n: snap sec or null, e: end sec or null, f, st, d, c: look for reps } */
+const FILM_MAX = 8;
+const IN_ARTIFACT = () => !!(window.claude && typeof window.claude.use === 'function') || /claude(usercontent)?\.(ai|com)$/.test(location.hostname);
+const AS_FILE = location.protocol === 'file:';
+function parseTime(v) {
+  v = String(v == null ? '' : v).trim(); if (!v) return null;
+  let m = v.match(/^(\d{1,3}):([0-5]\d)$/); if (m) return +m[1] * 60 + +m[2];
+  m = v.match(/^(\d{1,2}):([0-5]\d):([0-5]\d)$/); if (m) return +m[1] * 3600 + +m[2] * 60 + +m[3];
+  m = v.match(/^(\d{1,5})$/); if (m) return +m[1];
+  return NaN;
+}
+const fmtTime = s => s == null ? '' : `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+function ytT(t) { if (!t) return 0; if (/^\d+$/.test(t)) return +t; const m = t.match(/^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$/); return m ? (+(m[1] || 0)) * 3600 + (+(m[2] || 0)) * 60 + (+(m[3] || 0)) : 0; }
+const OWN_RE = /^film\/[\w.-]{1,80}\.(mp4|m4v|webm)$/i, DEV_RE = /^device:[\w-]{6,40}$/;
+function filmSrc(u) {
+  u = String(u == null ? '' : u).trim();
+  if (OWN_RE.test(u)) return { kind: 'own', name: 'This Playbook' };
+  if (DEV_RE.test(u)) return { kind: 'device', id: u.slice(7), name: 'This Device' };
+  let x; try { x = new URL(String(u).trim()); } catch (e) { return null; }
+  if (!/^https?:$/.test(x.protocol)) return null;
+  const h = x.hostname.replace(/^(www|m)\./, '');
+  let id = null;
+  if (h === 'youtu.be') id = x.pathname.slice(1).split('/')[0];
+  else if (/(^|\.)youtube(-nocookie)?\.com$/.test(h)) id = x.searchParams.get('v') || (x.pathname.match(/^\/(?:embed|shorts|live)\/([\w-]{6,})/) || [])[1];
+  if (id && /^[\w-]{6,20}$/.test(id)) return { kind: 'yt', id, t: ytT(x.searchParams.get('t') || x.searchParams.get('start') || ''), name: 'YouTube' };
+  if (h === 'vimeo.com' || h === 'player.vimeo.com') { const m = x.pathname.match(/\/(?:video\/)?(\d{5,})(?:\/([\da-f]{6,}))?/); if (m) return { kind: 'vimeo', id: m[1], hash: m[2] || x.searchParams.get('h') || '', name: 'Vimeo' }; }
+  if (h === 'drive.google.com') { const m = x.pathname.match(/\/file\/d\/([\w-]{10,})/); const q = x.searchParams.get('id'); if (m || q) return { kind: 'drive', id: m ? m[1] : q, name: 'Google Drive' }; }
+  if (/\.(mp4|m4v|webm|mov)$/i.test(x.pathname)) return { kind: 'file', name: 'Video File' };
+  if (/(^|\.)hudl\.com$/.test(h)) return { kind: 'link', name: 'Hudl' };
+  return { kind: 'link', name: h };
+}
+function cleanClip(c) {
+  if (!c || typeof c !== 'object') return null;
+  const u = str(c.u, 600).trim(); if (!filmSrc(u)) return null;
+  const n = v => Number.isFinite(v) && v >= 0 && v < 360000 ? Math.round(v) : null;
+  const k = { u, t: str(c.t, 60), s: n(c.s) || 0, n: n(c.n), e: n(c.e) };
+  if (k.n != null && k.n < k.s) k.n = null;
+  if (k.e != null && k.e <= (k.n != null ? k.n : k.s)) k.e = null;
+  if (PB.FORMATIONS[c.f]) k.f = c.f;
+  if (c.st === 'left' || c.st === 'right') k.st = c.st;
+  if (PB.FRONTS[c.d]) k.d = c.d;
+  if (PB.COVERAGES[c.c]) k.c = c.c;
+  return k;
+}
+function sanitizeFilm(o) {
+  const out = {};
+  if (!o || typeof o !== 'object') return out;
+  for (const [k, list] of Object.entries(o).slice(0, 400)) {
+    if (!Array.isArray(list) || !(PB.PLAYS[k] || /^book:[\w-]{1,20}$/.test(k))) continue;
+    const l = list.map(cleanClip).filter(Boolean).slice(0, FILM_MAX);
+    if (l.length) out[k] = l;
+  }
+  return out;
+}
+/* Team film: clips stored with the playbook (film/film.json beside the app). Read-only here; coaches add their own on top. */
+const TEAMFILM = {};
+const userClips = key => (S.film && S.film[key]) || [];
+const teamClips = key => TEAMFILM[key] || [];
+const clipsOf = key => [...teamClips(key).map(c => ({ ...c, team: true })), ...userClips(key)];
+function loadTeamFilm() {
+  if (!CFG.filmUrl && !window.PB_FILM) return;
+  (window.PB_FILM ? Promise.resolve(window.PB_FILM) : fetch(CFG.filmUrl).then(r => r.ok ? r.json() : {})).then(o => {
+    const clean = sanitizeFilm(o && o.clips ? o.clips : o);
+    for (const k of Object.keys(TEAMFILM)) delete TEAMFILM[k];
+    Object.assign(TEAMFILM, clean);
+    const f = document.querySelector('.film');
+    if (f) drawFilm(f.dataset.filmKey); else if (view === 'reps' && !(REPS && REPS.list && REPS.list.length)) render();
+  }).catch(() => { });
+}
+/* Clips from this device: the video itself stays in this browser (IndexedDB) and never travels in the team file. */
+const VDB = { db: null };
+function vdb() {
+  if (VDB.db) return VDB.db;
+  VDB.db = new Promise((res, rej) => { try { const q = indexedDB.open('living-playbook-film', 1); q.onupgradeneeded = () => q.result.createObjectStore('clips'); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); } catch (e) { rej(e); } });
+  VDB.db.catch(() => { VDB.db = null; });
+  return VDB.db;
+}
+async function vput(id, blob) { const db = await vdb(); return new Promise((res, rej) => { const t = db.transaction('clips', 'readwrite'); t.objectStore('clips').put(blob, id); t.oncomplete = res; t.onerror = () => rej(t.error); t.onabort = () => rej(t.error); }); }
+async function vget(id) { const db = await vdb(); return new Promise((res, rej) => { const q = db.transaction('clips').objectStore('clips').get(id); q.onsuccess = () => res(q.result || null); q.onerror = () => rej(q.error); }); }
+async function vdel(id) { try { const db = await vdb(); db.transaction('clips', 'readwrite').objectStore('clips').delete(id); } catch (e) { } }
+const blobUrls = {};
+async function hydrateFilm(root = document) {
+  for (const v of root.querySelectorAll('video[data-device]')) {
+    const id = v.dataset.device; if (v.dataset.done) continue; v.dataset.done = '1';
+    try {
+      if (!blobUrls[id]) { const b = await vget(id); if (!b) throw new Error('missing'); blobUrls[id] = URL.createObjectURL(b); }
+      v.src = blobUrls[id] + `#t=${v.dataset.from || 0}${v.dataset.to ? ',' + v.dataset.to : ''}`;
+    } catch (e) { const box = v.closest('.filmbox'); if (box) box.outerHTML = `<div class="filmbox off"><p>This clip was added from another device or browser, so it isn\u2019t saved here. Add it again from this device to watch it here.</p></div>`; }
+  }
+}
+/* The team file never carries device clips, since the video itself can't travel with it. */
+function teamFileData() {
+  const o = clone(S);
+  if (o.film) { for (const k of Object.keys(o.film)) { o.film[k] = o.film[k].filter(c => !DEV_RE.test(c.u)); if (!o.film[k].length) delete o.film[k]; } }
+  return o;
+}
+const playFilmKey = pk => pk;
+const bookFilmKey = id => 'book:' + id;
+/* A clip can drive a rep when it has a snap time and a player that can stop there. */
+const repReady = c => c.n != null && ['yt', 'file', 'own', 'device'].includes((filmSrc(c.u) || {}).kind);
+/* Links a phone can open from a printed QR code. */
+const qrAble = c => ['yt', 'vimeo', 'drive', 'file', 'link'].includes((filmSrc(c.u) || {}).kind);
+function watchUrl(c, at) {
+  const src = filmSrc(c.u); if (!src) return c.u;
+  const t = at == null ? c.s : at;
+  if (src.kind === 'yt') return `https://youtu.be/${src.id}${t ? '?t=' + t : ''}`;
+  if (src.kind === 'vimeo') return `https://vimeo.com/${src.id}${src.hash ? '/' + src.hash : ''}${t ? '#t=' + t + 's' : ''}`;
+  if (src.kind === 'file') return c.u.split('#')[0] + (t ? '#t=' + t : '');
+  return c.u;
+}
+/* How film can play here: 'all' on the website, 'link' inside claude.ai (other sites cannot be framed), 'noyt' when opened as a file (YouTube refuses file pages). */
+const filmMode = () => IN_ARTIFACT() ? 'link' : AS_FILE ? 'noyt' : 'all';
+function canEmbed(src) { if (src.kind === 'own' || src.kind === 'device') return true; const m = filmMode(); return m === 'all' ? src.kind !== 'link' : m === 'noyt' ? src.kind === 'file' : false; }
+function clipLabel(c, i) { return c.t.trim() || `Clip ${i + 1}`; }
+function filmPlayer(c, { from, to, autoplay = false, title = 'Film' } = {}) {
+  const src = filmSrc(c.u);
+  if (!src) return '';
+  const a = from == null ? c.s : from, b = to == null ? c.e : to;
+  const open = ['own', 'device'].includes(src.kind) ? '' : `<a class="filmlink" href="${esc(watchUrl(c, a))}" target="_blank" rel="noopener">Open in ${esc(src.name)}</a>`;
+  if (!navigator.onLine && !['link', 'device'].includes(src.kind)) return `<div class="filmbox off"><p>Film needs an internet connection. The diagrams and reps still work offline.</p></div>`;
+  if (!canEmbed(src)) {
+    const why = src.kind === 'link' ? `This film plays on ${esc(src.name)}.` : filmMode() === 'link' ? 'Film opens in a new tab from this view.' : 'Film opens in a new tab when the playbook is opened as a file.';
+    return `<div class="filmbox off"><p>${why}${src.kind === 'link' && /hudl/i.test(src.name) ? ' You may need to sign in to Hudl.' : ''}</p><a class="btn" href="${esc(watchUrl(c, a))}" target="_blank" rel="noopener">Watch on ${esc(src.name)}</a></div>`;
+  }
+  let frame;
+  if (src.kind === 'yt') {
+    const q = new URLSearchParams({ rel: '0', playsinline: '1', modestbranding: '1' });
+    if (a) q.set('start', a); if (b != null) q.set('end', b); if (autoplay) { q.set('autoplay', '1'); q.set('mute', '1'); }
+    frame = `<iframe src="https://www.youtube-nocookie.com/embed/${src.id}?${q}" title="${esc(title)}" allow="autoplay; encrypted-media; picture-in-picture; fullscreen" allowfullscreen loading="lazy" referrerpolicy="strict-origin-when-cross-origin"></iframe>`;
+  } else if (src.kind === 'vimeo') {
+    const q = new URLSearchParams(); if (src.hash) q.set('h', src.hash); if (autoplay) { q.set('autoplay', '1'); q.set('muted', '1'); }
+    frame = `<iframe src="https://player.vimeo.com/video/${src.id}?${q}${a ? '#t=' + a + 's' : ''}" title="${esc(title)}" allow="autoplay; fullscreen; picture-in-picture" allowfullscreen loading="lazy"></iframe>`;
+  } else if (src.kind === 'drive') {
+    frame = `<iframe src="https://drive.google.com/file/d/${src.id}/preview" title="${esc(title)}" allow="autoplay; fullscreen" allowfullscreen loading="lazy"></iframe>`;
+  } else if (src.kind === 'device') {
+    frame = `<video controls playsinline preload="metadata" ${autoplay ? 'autoplay muted' : ''} data-device="${esc(src.id)}" data-from="${a || 0}" ${b != null ? `data-to="${b}"` : ''} title="${esc(title)}"></video>`;
+  } else {
+    frame = `<video controls playsinline preload="metadata" ${autoplay ? 'autoplay muted' : ''} data-from="${a || 0}" ${b != null ? `data-to="${b}"` : ''} src="${esc(c.u.split('#')[0])}#t=${a || 0}${b != null ? ',' + b : ''}" title="${esc(title)}"></video>`;
+  }
+  const note = src.kind === 'drive' && a ? `<p class="small">Google Drive starts from the beginning. Skip to ${fmtTime(a)}.</p>` : '';
+  return `<div class="filmbox"><div class="filmframe">${frame}</div>${note}${open}</div>`;
+}
+/* Stop a direct video file at its end mark (YouTube does this itself with the end setting). */
+document.addEventListener('timeupdate', e => {
+  const v = e.target; if (!(v instanceof HTMLVideoElement) || !v.dataset.to) return;
+  if (v.currentTime >= +v.dataset.to) { v.pause(); v.currentTime = +v.dataset.to; }
+}, true);
+let filmOpen = {};
+function filmCardHTML(key, isBook) {
+  const list = clipsOf(key), sel = Math.min(filmOpen[key] || 0, Math.max(0, list.length - 1));
+  const nt = teamClips(key).length;
+  const items = list.map((c, i) => {
+    const src = filmSrc(c.u) || { name: 'Link' };
+    const meta = [c.team ? 'Team Film' : src.name, c.s ? `Starts at ${fmtTime(c.s)}` : '', c.n != null ? `Snap at ${fmtTime(c.n)}` : '', repReady(c) ? 'Ready for Virtual Reps' : ''].filter(Boolean).join(' · ');
+    return `<li class="clip ${i === sel ? 'on' : ''}"><button class="cliphead" data-film-play="${i}" aria-pressed="${i === sel}"><b>${esc(clipLabel(c, i))}</b><span class="small">${esc(meta)}</span></button>${c.team ? '' : `<div class="row"><button class="btn" data-film-edit="${i - nt}">Edit</button><button class="btn" data-film-del="${i - nt}">Remove</button></div>`}</li>`;
+  }).join('');
+  return `<div class="card film" data-film-key="${esc(key)}" data-film-book="${isBook ? 1 : ''}"><h2>Film</h2>
+    ${list.length ? filmPlayer(list[sel], { title: clipLabel(list[sel], sel) }) + `<ul class="cliplist">${items}</ul>` : `<p class="small">No film yet. Paste a YouTube, Vimeo, Google Drive, or Hudl link to show this play on film.</p>`}
+    <div class="row">${userClips(key).length < FILM_MAX ? `<button class="btn" data-film-add="1">Add Film</button>` : `<p class="small">This play has the most clips it can hold (${FILM_MAX}). Remove one to add another.</p>`}</div></div>`;
+}
+function drawFilm(key) {
+  const el = document.querySelector(`.film[data-film-key="${CSS.escape(key)}"]`); if (!el) return;
+  el.outerHTML = filmCardHTML(key, !!el.dataset.filmBook);
+  hydrateFilm();
+}
+function filmSheet(key, idx, isBook) {
+  const list = userClips(key), c = idx == null ? null : list[idx];
+  let devId = c && DEV_RE.test(c.u) ? c.u : null, devFile = null;
+  const pk = isBook ? null : key, base = pk ? cfgOf(pk) : null;
+  const anyOpt = (obj, sel) => `<option value="">Any</option>${opt(obj, sel || '')}`;
+  openSheet(c ? 'Edit Film' : 'Add Film', `
+    <div class="f"><span class="lbl" id="fmSrcLbl">Where the Film Is</span><div class="seg" role="group" aria-labelledby="fmSrcLbl"><button data-fmsrc="link" aria-pressed="${!devId}">A Link</button><button data-fmsrc="device" aria-pressed="${!!devId}">From This Device</button></div></div>
+    <div class="f" id="fmLinkF" ${devId ? 'hidden' : ''}><label for="fmUrl">Link</label><input type="url" id="fmUrl" inputmode="url" autocomplete="off" placeholder="https://youtu.be/..." value="${esc(c && !devId ? c.u : '')}" aria-describedby="fmUrlMsg"><p class="small" id="fmUrlMsg">YouTube (unlisted works), Vimeo, Google Drive, a video file link, or Hudl.</p></div>
+    <div class="f" id="fmDevF" ${devId ? '' : 'hidden'}><label for="fmFile">Video File</label><input type="file" id="fmFile" accept="video/mp4,video/webm,video/quicktime,video/*" aria-describedby="fmFileMsg"><p class="small" id="fmFileMsg">${devId ? 'A video is saved for this clip. Choose another file to replace it.' : 'Plays inside the app, even offline. It stays on this device only and does not go out in the team file.'}</p></div>
+    <div class="f"><label for="fmLabel">Label</label><input type="text" id="fmLabel" maxlength="60" placeholder="vs Cover 3, Week 4" value="${esc(c ? c.t : '')}"></div>
+    <div class="grid2"><div class="f"><label for="fmStart">Start Time</label><input type="text" id="fmStart" inputmode="numeric" placeholder="1:20" value="${esc(c && c.s ? fmtTime(c.s) : '')}" aria-describedby="fmStartMsg"><p class="small" id="fmStartMsg">Minutes and seconds. Leave blank to start at the beginning.</p></div>
+    <div class="f"><label for="fmEnd">End Time</label><input type="text" id="fmEnd" inputmode="numeric" placeholder="1:32" value="${esc(c && c.e != null ? fmtTime(c.e) : '')}" aria-describedby="fmEndMsg"><p class="small" id="fmEndMsg">Optional. Where the play is over.</p></div></div>
+    <fieldset class="stack16"><legend>For Virtual Reps</legend>
+      <p class="small">Add the snap time and the reps can show this film. The player watches up to the snap, answers, then sees the rest. Works with YouTube links, video file links, and video from this device.</p>
+      <div class="f"><label for="fmSnap">Snap Time</label><input type="text" id="fmSnap" inputmode="numeric" placeholder="1:24" value="${esc(c && c.n != null ? fmtTime(c.n) : '')}" aria-describedby="fmSnapMsg"><p class="small" id="fmSnapMsg">The moment the ball is snapped.</p></div>
+      ${pk ? `<p class="small">Set the look on the film so the question matches what the player sees.</p>
+      <div class="grid2"><div class="f"><label for="fmForm">Formation</label><select id="fmForm">${opt(PB.FORMATIONS, (c && c.f) || base.form, formL)}</select></div>
+      <div class="f"><label for="fmStr">Strength</label><select id="fmStr"><option value="right" ${(c && c.st) !== 'left' ? 'selected' : ''}>Right</option><option value="left" ${(c && c.st) === 'left' ? 'selected' : ''}>Left</option></select></div>
+      <div class="f"><label for="fmFront">Front</label><select id="fmFront">${anyOpt(PB.FRONTS, c && c.d)}</select></div>
+      <div class="f"><label for="fmCov">Coverage</label><select id="fmCov">${anyOpt(PB.COVERAGES, c && c.c)}</select></div></div>` : ''}
+    </fieldset>
+    <div id="fmMsg" aria-live="polite"></div>
+    <div class="actionbar" style="position:static;border:0;padding:0"><button class="btn" id="fmCancel">Cancel</button><button class="btn main" id="fmSave" style="flex:1">${c ? 'Save Changes' : 'Add Film'}</button></div>`, () => {
+    $('#fmCancel').onclick = closeSheet;
+    document.querySelectorAll('[data-fmsrc]').forEach(b => b.onclick = () => { const d = b.dataset.fmsrc === 'device'; document.querySelectorAll('[data-fmsrc]').forEach(x => x.setAttribute('aria-pressed', String(x === b))); $('#fmLinkF').hidden = d; $('#fmDevF').hidden = !d; });
+    $('#fmFile').onchange = () => { const f = $('#fmFile').files[0]; devFile = f || null; if (f && !$('#fmLabel').value) $('#fmLabel').value = f.name.replace(/\.[^.]+$/, '').slice(0, 60); };
+    $('#fmUrl').addEventListener('change', () => { const src = filmSrc($('#fmUrl').value); if (src && src.t && !$('#fmStart').value) $('#fmStart').value = fmtTime(src.t); });
+    $('#fmSave').onclick = async () => {
+      const errs = [];
+      const dev = $('[data-fmsrc="device"]').getAttribute('aria-pressed') === 'true';
+      const mark = (id, msg) => { const el = $('#' + id); el.setAttribute('aria-invalid', msg ? 'true' : 'false'); const m = $('#' + id + 'Msg'); if (m) { if (!m.dataset.help) m.dataset.help = m.textContent; m.textContent = msg || m.dataset.help; m.classList.toggle('err', !!msg); m.classList.toggle('small', !msg); } if (msg) errs.push(id); };
+      let u = $('#fmUrl').value.trim(); const src = filmSrc(u);
+      if (dev) mark('fmFile', !devFile && !devId ? 'Choose a video file from this device.' : devFile && devFile.size > 500e6 ? 'That file is over 500 MB. Trim it to the play first.' : devFile && !/^video\//.test(devFile.type) && !/\.(mp4|m4v|mov|webm)$/i.test(devFile.name) ? 'That file isn\u2019t a video. Pick an MP4, MOV, or WebM file.' : '');
+      else mark('fmUrl', !u ? 'Paste the link to the film.' : !src || ['own', 'device'].includes(src.kind) ? 'That doesn\u2019t look like a web link. It should start with https://' : '');
+      const s = parseTime($('#fmStart').value), e = parseTime($('#fmEnd').value), n = parseTime($('#fmSnap').value);
+      const bad = 'Use minutes and seconds, like 1:20.';
+      mark('fmStart', Number.isNaN(s) ? bad : '');
+      mark('fmSnap', Number.isNaN(n) ? bad : n != null && s != null && !Number.isNaN(s) && n < s ? 'The snap can\u2019t come before the start time.' : '');
+      mark('fmEnd', Number.isNaN(e) ? bad : e != null && !Number.isNaN(n) && e <= (n != null ? n : (s || 0)) ? 'The end has to come after the start and the snap.' : '');
+      if (errs.length) { $('#fmMsg').innerHTML = `<p class="err">Fix the ${errs.length === 1 ? 'field' : 'fields'} marked above.</p>`; $('#' + errs[0]).focus(); return; }
+      if (dev) {
+        if (devFile) {
+          const id = 'device:' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+          $('#fmSave').disabled = true; $('#fmMsg').innerHTML = '<p class="small">Saving the video on this device.</p>';
+          try { await vput(id.slice(7), devFile); } catch (er) { $('#fmSave').disabled = false; $('#fmMsg').innerHTML = `<p class="err">${er && er.name === 'QuotaExceededError' ? 'This device is out of room for video. Remove some clips or use a link instead.' : 'This browser won\u2019t save video here. Use a link instead.'}</p>`; return; }
+          if (devId) { vdel(devId.slice(7)); delete blobUrls[devId.slice(7)]; }
+          devId = id;
+        }
+        u = devId;
+      } else if (devId) { vdel(devId.slice(7)); }
+      const clip = cleanClip({ u, t: $('#fmLabel').value, s: s || 0, n, e, f: pk ? $('#fmForm').value : undefined, st: pk ? $('#fmStr').value : undefined, d: pk ? $('#fmFront').value : undefined, c: pk ? $('#fmCov').value : undefined });
+      S.film = S.film || {}; const l = [...userClips(key)];
+      if (c) l[idx] = clip; else l.push(clip);
+      S.film[key] = l.slice(0, FILM_MAX); filmOpen[key] = teamClips(key).length + (c ? idx : l.length - 1); save();
+      closeSheet(); drawFilm(key);
+      toast(n != null && !repReady(clip) ? 'Film saved. Virtual Reps can use YouTube, video files, and clips from this device, not this kind of link.' : DEV_RE.test(clip.u) ? 'Film saved on this device.' : c ? 'Film updated.' : 'Film added.');
+    };
+  });
+}
+document.addEventListener('click', e => {
+  const t = e.target.closest('[data-film-add],[data-film-edit],[data-film-del],[data-film-play]'); if (!t) return;
+  const card = t.closest('.film'); if (!card) return;
+  const key = card.dataset.filmKey, isBook = !!card.dataset.filmBook;
+  if (t.dataset.filmAdd) filmSheet(key, null, isBook);
+  else if (t.dataset.filmEdit != null) filmSheet(key, +t.dataset.filmEdit, isBook);
+  else if (t.dataset.filmPlay != null) { filmOpen[key] = +t.dataset.filmPlay; drawFilm(key); }
+  else if (t.dataset.filmDel != null) {
+    const i = +t.dataset.filmDel, before = userClips(key).slice(), gone = before[i];
+    S.film[key] = before.filter((_, j) => j !== i); if (!S.film[key].length) delete S.film[key];
+    filmOpen[key] = 0; save(); drawFilm(key);
+    const purge = setTimeout(() => { if (DEV_RE.test(gone.u) && !Object.values(S.film || {}).some(l => l.some(x => x.u === gone.u))) vdel(gone.u.slice(7)); }, 7000);
+    toast(`Removed ${clipLabel(gone, i)}.`, () => { clearTimeout(purge); S.film[key] = before; save(); drawFilm(key); });
+  }
+});
+addEventListener('online', () => { const f = document.querySelector('.film'); if (f) drawFilm(f.dataset.filmKey); });
+addEventListener('offline', () => { const f = document.querySelector('.film'); if (f) drawFilm(f.dataset.filmKey); });
+/* QR codes for printouts */
+function qrPng(text, px = 300) {
+  if (!window.qrcode) return null;
+  const q = window.qrcode(0, 'M'); q.addData(text); q.make();
+  const n = q.getModuleCount(), quiet = 4, cell = Math.floor(px / (n + quiet * 2)), size = cell * (n + quiet * 2);
+  const cv = document.createElement('canvas'); cv.width = cv.height = size; const g = cv.getContext('2d');
+  g.fillStyle = '#fff'; g.fillRect(0, 0, size, size); g.fillStyle = '#000';
+  for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) if (q.isDark(r, c)) g.fillRect((c + quiet) * cell, (r + quiet) * cell, cell, cell);
+  return cv.toDataURL('image/png');
+}
+
 function load() {
   try {
     const raw = localStorage.getItem(KEY); const s = raw ? sanitize(JSON.parse(raw)) : null;
@@ -151,6 +405,7 @@ function render() {
   else el.innerHTML = pageView(v);
   document.title = `${viewName(v)} · ${teamName()} Playbook`;
   document.body.classList.toggle('has-bar', !!el.querySelector('.actionbar .btn'));
+  hydrateFilm(el);
 }
 
 function teamView() {
@@ -236,6 +491,7 @@ function playView(pk) {
     <div class="actionbar playbar"><button class="btn main" id="runPlay" disabled>Run the Play</button><button class="btn" id="slowBtn" aria-pressed="false">Slow</button><button class="btn" id="resetPlay" disabled>Reset</button><span class="small status" id="playStatus" aria-live="polite"></span></div>
   </div>
   <div class="grid2" id="playInfo"></div>
+  ${filmCardHTML(playFilmKey(pk), false)}
   <div class="row"><label class="libitem" style="flex:1"><input type="checkbox" data-lib="${pk}" ${S.plays.includes(pk) ? 'checked' : ''}><span>Include ${esc(playL(pk))} in My Book</span></label></div>
 `;
 }
@@ -275,6 +531,7 @@ function bookView(k) {
   ${p.note ? `<p class="small">${esc(p.note)}</p>` : ''}</div>
   <div class="stack16">
     <div class="card"><h2>Assignments</h2>${p.rows.length ? `<table class="stack"><thead><tr><th>Position</th><th>Assignment</th></tr></thead><tbody>${p.rows.map(([a, b]) => `<tr><td data-l="Position"><b>${esc(a)}</b></td><td data-l="Assignment">${esc(b)}</td></tr>`).join('')}</tbody></table>` : '<p class="small">This page has no written assignments. The drawing is the whole page.</p>'}</div>
+    ${filmCardHTML(bookFilmKey(p.id), true)}
     <div class="card"><h2>${m ? 'Closest Library Play' : 'Source'}</h2>
       ${m ? `<p>The library\u2019s animated <b>${esc(playL(m.play))}</b> is the nearest match. It is a teaching version, so check it against your drawing.</p><div class="row"><button class="btn" data-animate="${m.play}" data-form="${m.form || ''}">Animate ${esc(playL(m.play))}</button></div>` : ''}
       <p class="small">Page ${esc(p.id)} of ${esc(BOOK.source)}. Use the arrow keys to move between pages.</p></div>
@@ -323,12 +580,17 @@ const shuffle = a => { const b = [...a]; for (let i = b.length - 1; i > 0; i--) 
 const pick = a => a[Math.floor(Math.random() * a.length)];
 const posName = k => OL_KEYS.includes(k) ? ({ LT: 'Left Tackle', LG: 'Left Guard', C: 'Center', RG: 'Right Guard', RT: 'Right Tackle' })[k] : `${posL(k)} (${({ Q: 'Quarterback', H: 'Running Back', F: 'Fullback', T: 'Tailback', X: 'Split End', Z: 'Flanker', Y: 'Tight End', S: 'Slot', W: 'Second Slot', U: 'Second Tight End' })[k] || k})`;
 const defName = d => `${d.label}${d.key ? '' : ''}`;
-function libRep(pos) {
+const filmPlays = () => S.plays.filter(pk => clipsOf(playFilmKey(pk)).some(repReady));
+function libRep(pos, useFilm) {
+  const withFilm = useFilm ? filmPlays() : [];
   for (let tries = 0; tries < 60; tries++) {
-    const pk = pick(S.plays); if (!pk) return null;
+    const pk = pick(withFilm.length && tries < 40 ? withFilm : S.plays); if (!pk) return null;
     const P = PB.PLAYS[pk], base = cfgOf(pk);
+    const film = useFilm ? pick(clipsOf(playFilmKey(pk)).filter(repReady)) || null : null;
     const c = { play: pk, form: base.form, strength: pick(['right', 'left']), front: pick(Object.keys(PB.FRONTS)), cov: pick(Object.keys(PB.COVERAGES)), outcome: pick(['give', 'keep', 'pitch']) };
+    if (film) { c.form = film.f || base.form; c.strength = film.st || base.strength || 'right'; if (film.d) c.front = film.d; if (film.c) c.cov = film.c; }
     const r = E.plan(c);
+    r.film = film;
     if (r.error) continue;
     const me = r.off.find(o => o.key === pos);
     if (!me) continue;
@@ -367,37 +629,43 @@ function libRep(pos) {
   }
   return null;
 }
-function bookRep(used) {
-  const pages = shuffle(BOOK.plays.filter(p => p.rows.length >= 3 && !used.has(p.id)));
+function bookRep(used, useFilm) {
+  const all = BOOK.plays.filter(p => p.rows.length >= 3 && !used.has(p.id));
+  const filmed = useFilm ? all.filter(p => clipsOf(bookFilmKey(p.id)).some(repReady)) : [];
+  const pages = [...shuffle(filmed), ...shuffle(all.filter(p => !filmed.includes(p)))];
   for (const p of pages) {
     const distinct = [...new Map(p.rows.map(r => [r[1].trim(), r])).values()].filter(r => r[1].trim());
     if (distinct.length < 3) continue;
     const row = pick(distinct);
     const opts = shuffle([row, ...shuffle(distinct.filter(x => x !== row)).slice(0, 3)]);
-    return { kind: 'book', page: p, ctx: `${p.group}${p.vs ? ' vs. ' + p.vs : ''}`, q: `${p.title}. What is the ${row[0]} assignment?`, choices: opts.map(x => ({ id: x[1], t: x[1] })), answer: row[1], explain: `${row[0]}: ${row[1]}` };
+    return { kind: 'book', film: useFilm ? pick(clipsOf(bookFilmKey(p.id)).filter(repReady)) || null : null, page: p, ctx: `${p.group}${p.vs ? ' vs. ' + p.vs : ''}`, q: `${p.title}. What is the ${row[0]} assignment?`, choices: opts.map(x => ({ id: x[1], t: x[1] })), answer: row[1], explain: `${row[0]}: ${row[1]}` };
   }
   return null;
 }
-function startReps(mode, pos, n) {
+function startReps(mode, pos, n, film) {
   const list = [], used = new Set();
   for (let k = 0; k < n * 3 && list.length < n; k++) {
-    const rep = mode === 'book' ? bookRep(used) : libRep(pos);
+    const rep = mode === 'book' ? bookRep(used, film) : libRep(pos, film);
     if (!rep) break;
+    if (rep.r && rep.r.film) rep.film = rep.r.film;
     if (rep.page) used.add(rep.page.id);
     list.push(rep);
   }
-  REPS = { mode, pos, n, list, i: 0, correct: 0, answer: null, missed: [], err: list.length ? null : (mode === 'book' ? 'No HHS pages have enough assignments to quiz on.' : `No plays in your book give the ${posName(pos)} a rep to answer. Add more plays in the play library or pick another position.`) };
+  REPS = { mode, pos, n, film, list, i: 0, correct: 0, answer: null, missed: [], err: list.length ? null : (mode === 'book' ? 'No HHS pages have enough assignments to quiz on.' : `No plays in your book give the ${posName(pos)} a rep to answer. Add more plays in the play library or pick another position.`) };
   render();
 }
 function repsSetupView() {
   const book = !!(CFG.book && BOOK);
   const mode = (REPS && REPS.mode) || 'lib', pos = (REPS && REPS.pos) || 'Z', n = (REPS && REPS.n) || 10;
+  const nFilm = mode === 'book' ? (BOOK ? BOOK.plays.filter(p => clipsOf(bookFilmKey(p.id)).some(repReady)).length : 0) : filmPlays().length;
+  const useFilm = nFilm > 0 && !(REPS && REPS.film === false);
   const grp = (label, keys) => `<optgroup label="${label}">${keys.map(k => `<option value="${k}" ${k === pos ? 'selected' : ''}>${esc(posName(k))}</option>`).join('')}</optgroup>`;
   const last = Object.entries(S.reps || {}).map(([k, v]) => `<li>${esc(k.startsWith('book') ? 'HHS Assignments' : posName(k.split(':')[1]))}: ${v.score} of ${v.total} on ${esc(v.date)}</li>`).join('');
   return `<div class="head"><span class="small">Plays</span><h1>Virtual Reps</h1><p>A walk-through without 22 people on the field. Pick a position, answer your assignment before the snap, then watch the play run.</p></div>
   <div class="card fields">
     ${book ? `<div class="f"><span class="lbl" id="rmLbl">What to Rep</span><div class="seg" role="group" aria-labelledby="rmLbl"><button data-rmode="lib" aria-pressed="${mode === 'lib'}">Library Plays</button><button data-rmode="book" aria-pressed="${mode === 'book'}">HHS Assignments</button></div></div>` : ''}
     <div class="f" ${mode === 'book' ? 'hidden' : ''}><label for="rPos">Position</label><select id="rPos">${grp('Quarterback', ['Q'])}${grp('Receivers', ['X', 'Z', 'Y', 'S', 'W', 'U'])}${grp('Backs', ['H', 'F'])}${grp('Line', OL_KEYS)}</select></div>
+    ${nFilm ? `<div class="f"><span class="lbl" id="rfLbl">Film</span><div class="seg" role="group" aria-labelledby="rfLbl"><button data-rfilm="1" aria-pressed="${useFilm}">Use Film</button><button data-rfilm="0" aria-pressed="${!useFilm}">Diagrams Only</button></div><p class="small">${nFilm} ${mode === 'book' ? (nFilm === 1 ? 'page has' : 'pages have') : (nFilm === 1 ? 'play has' : 'plays have')} film ready for reps. Film reps come first, then diagram reps fill the rest.${filmMode() !== 'all' ? ' Film opens in a new tab from this view.' : ''}</p></div>` : ''}
     <div class="f"><label for="rN">Number of Reps</label><select id="rN">${[5, 10, 20].map(k => `<option ${k === n ? 'selected' : ''}>${k}</option>`).join('')}</select></div>
     ${REPS && REPS.err ? `<p class="err">${esc(REPS.err)}</p>` : ''}
     ${last ? `<div><span class="lbl">Last Results</span><ul class="small">${last}</ul></div>` : ''}
@@ -412,8 +680,10 @@ function repView() {
   const choices = rep.kind === 'tap'
     ? `<p class="small">${done ? '' : 'Tap a defender on the field. Keyboard: Tab to a defender, then press Enter.'}</p>`
     : `<div class="choices" role="group" aria-label="Answers">${rep.choices.map((c, i) => { const st = !done ? '' : c.id === rep.answer ? 'right' : c.id === R.answer ? 'wrong' : ''; return `<button class="choice ${st}" data-ans="${esc(c.id)}" ${done ? 'disabled' : ''}><span class="key">${i + 1}</span><span class="verbatim">${esc(c.t)}</span>${st === 'right' ? '<span class="ansmark">Correct Answer</span>' : st === 'wrong' ? '<span class="ansmark">Your Answer</span>' : ''}</button>`; }).join('')}</div>`;
+  const fc = rep.film;
+  const filmHTML = !fc ? '' : `<div class="repfilm"><span class="lbl">${done ? 'After the Snap' : 'Before the Snap'}</span>${filmPlayer(fc, done ? { from: fc.n, to: fc.e != null ? fc.e : fc.n + 10, autoplay: true, title: 'After the snap' } : { from: fc.s, to: fc.n, autoplay: true, title: 'Before the snap' })}<p class="small">${done ? 'Watch the play finish.' : `Watch the look. The film stops at the snap${filmMode() === 'all' && filmSrc(fc.u).kind !== 'link' ? '' : ` (${fmtTime(fc.n)}), so pause it there`}, then answer.`}</p></div>`;
   return `<div class="head"><span class="small">Virtual Reps · Rep ${R.i + 1} of ${R.list.length} · ${plural(R.correct, 'Correct Answer', 'Correct Answers')}</span><h1>${esc(rep.kind === 'book' ? rep.page.title : playL(rep.c.play))}</h1><p class="small">${esc(rep.ctx)}${rep.kind !== 'book' ? ` · You are the ${esc(posName(R.pos))}, ringed in yellow` : ''}</p></div>
-  <div class="card">${field}
+  <div class="card">${filmHTML}${field}
     <p class="repq"><b>${esc(rep.q)}</b></p>${choices}
     <div aria-live="polite">${done ? `<p class="${ok ? 'okmsg' : 'err'}">${ok ? 'Correct.' : 'Not quite.'} ${esc(rep.explain)}</p>` : ''}</div>
   </div>
@@ -486,13 +756,14 @@ document.addEventListener('click', e => {
   if (view !== 'reps') return;
   const t = e.target.closest('button,[data-def]'); if (!t) return;
   if (t.dataset.rmode) { REPS = { ...(REPS || {}), mode: t.dataset.rmode, list: [], err: null }; render(); return; }
-  if (t.id === 'startReps') { const mode = (REPS && REPS.mode) || 'lib'; startReps(mode, $('#rPos') ? $('#rPos').value : 'Z', +$('#rN').value); return; }
+  if (t.dataset.rfilm) { REPS = { ...(REPS || {}), film: t.dataset.rfilm === '1', list: [], err: null }; render(); return; }
+  if (t.id === 'startReps') { const mode = (REPS && REPS.mode) || 'lib', f = $('[data-rfilm="1"]'); startReps(mode, $('#rPos') ? $('#rPos').value : 'Z', +$('#rN').value, !!(f && f.getAttribute('aria-pressed') === 'true')); return; }
   if (t.dataset.ans !== undefined) { answerRep(t.dataset.ans); return; }
   if (t.dataset.def) { answerRep(t.dataset.def); return; }
   if (t.id === 'nextRep') nextRep();
   if (t.id === 'skipRep') { answerRep('__skip'); }
-  if (t.id === 'quitReps' || t.id === 'repsSetup') { stopAnim(); REPS = { mode: REPS.mode, pos: REPS.pos, n: REPS.n, list: [] }; render(); }
-  if (t.id === 'repsAgain') startReps(REPS.mode, REPS.pos, REPS.n);
+  if (t.id === 'quitReps' || t.id === 'repsSetup') { stopAnim(); REPS = { mode: REPS.mode, pos: REPS.pos, n: REPS.n, film: REPS.film, list: [] }; render(); }
+  if (t.id === 'repsAgain') startReps(REPS.mode, REPS.pos, REPS.n, REPS.film);
 });
 document.addEventListener('input', e => {
   if (e.target.id !== 'pName' || !REPS) return;
@@ -718,9 +989,9 @@ function fileSheet() {
     <div class="stack16" id="startOverArea"><div class="row"><button class="btn danger" id="startOver">Start a New Book</button></div></div>
     <div class="actionbar" style="position:static;border:0;padding:0"><button class="btn main" id="saveTeam" style="flex:1">Save Team File</button></div>`, () => {
     const msg = $('#fileMsg');
-    $('#saveTeam').onclick = () => saveFile(`${slug(S.team.name)}-playbook.json`, JSON.stringify(S, null, 1), msg);
+    $('#saveTeam').onclick = () => saveFile(`${slug(S.team.name)}-playbook.json`, JSON.stringify(teamFileData(), null, 1), msg);
     $('#loadFile').onchange = e => { const f = e.target.files[0]; if (!f) return; const rd = new FileReader(); rd.onload = () => importText(rd.result, msg); rd.onerror = () => { msg.innerHTML = '<p class="err">That file could not be read.</p>'; }; rd.readAsText(f); };
-    $('#copyFile').onclick = async () => { try { await navigator.clipboard.writeText(JSON.stringify(S)); msg.innerHTML = '<p class="okmsg">Copied. Paste it into a note or a message.</p>'; } catch (e) { msg.innerHTML = '<p class="err">Copy was blocked. Select the text in the box and copy it yourself.</p>'; $('#pasteBox').value = JSON.stringify(S); } };
+    $('#copyFile').onclick = async () => { try { await navigator.clipboard.writeText(JSON.stringify(teamFileData())); msg.innerHTML = '<p class="okmsg">Copied. Paste it into a note or a message.</p>'; } catch (e) { msg.innerHTML = '<p class="err">Copy was blocked. Select the text in the box and copy it yourself.</p>'; $('#pasteBox').value = JSON.stringify(teamFileData()); } };
     $('#loadPaste').onclick = () => importText($('#pasteBox').value, msg, $('#pasteBox'));
     $('#startOver').onclick = () => {
       $('#startOverArea').innerHTML = `<p class="err">This clears every change in this browser. Team files you saved are not touched.</p><div class="row"><button class="btn danger" id="yesClear">Yes, Clear It</button><button class="btn" id="noClear">Keep My Book</button></div>`;
@@ -776,6 +1047,7 @@ async function bookContent(progress) {
   for (const f of Object.keys(PB.FORMATIONS)) { img['f-' + f] = await svgToPng(offOnlySVG(f), 1080, 240); progress(++n, total); }
   for (const m of Object.keys(PB.MOTIONS)) { img['m-' + m] = await svgToPng(motionSVG(m), 1080, 260); progress(++n, total); }
   for (const p of plays) { if (!p.r.error) img['p-' + p.pk] = await svgToPng(playSVG(p.r, S.exp.defense), 1620, 930); progress(++n, total); }
+  for (const p of plays) { const c = clipsOf(playFilmKey(p.pk)).find(qrAble); if (c) { try { img['q-' + p.pk] = qrPng(watchUrl(c), 330); } catch (e) { } } }
   return { plays, img };
 }
 function playRows(r) {
@@ -790,6 +1062,7 @@ async function runExport(kind) {
   try {
     if (kind === 'pdf') { if (!window.jspdf) await loadScript('vendor/jspdf.umd.min.js'); }
     else if (!window.PptxGenJS) await loadScript('vendor/pptxgen.bundle.js');
+    if (!window.qrcode && S.plays.some(pk => clipsOf(playFilmKey(pk)).some(qrAble))) await loadScript('vendor/qrcode.js').catch(() => {});
   } catch (e) { msg.innerHTML = '<p class="err">The export tools did not load. Check your connection and try again.</p>'; b1.disabled = b2.disabled = false; return; }
   try {
     const content = await bookContent((n, t) => { msg.innerHTML = `<p class="small">Drawing diagrams, ${n} of ${t}</p>`; });
@@ -815,7 +1088,7 @@ function buildPDF({ plays, img }) {
   const footer = () => { doc.setFont('helvetica', 'normal'); doc.setFontSize(9); doc.setTextColor(...mute); doc.text(`${teamName()} Offensive Playbook`, M, H - 30); doc.text(String(doc.getNumberOfPages()), W - M, H - 30, { align: 'right' }); };
   const newPage = () => { doc.addPage(); y = M; doc.setFillColor(...acc); doc.rect(0, 0, W, 6, 'F'); footer(); };
   const need = h => { if (y + h > H - 54) newPage(); };
-  const title = (t, kicker) => { if (kicker) { doc.setFont('helvetica', 'bold'); doc.setFontSize(10); doc.setTextColor(...mute); doc.text(kicker.toUpperCase(), M, y); y += 18; } doc.setFont('helvetica', 'bold'); doc.setFontSize(26); doc.setTextColor(...ink); doc.text(doc.splitTextToSize(t, CW), M, y + 8); y += 40; };
+  const title = (t, kicker, w = CW) => { if (kicker) { doc.setFont('helvetica', 'bold'); doc.setFontSize(10); doc.setTextColor(...mute); doc.text(kicker.toUpperCase(), M, y); y += 18; } doc.setFont('helvetica', 'bold'); doc.setFontSize(26); doc.setTextColor(...ink); doc.text(doc.splitTextToSize(t, w), M, y + 8); y += 40; };
   const para = (t, size = 11, bold = false) => { doc.setFont('helvetica', bold ? 'bold' : 'normal'); doc.setFontSize(size); doc.setTextColor(...ink); const lines = doc.splitTextToSize(t, CW); for (const ln of lines) { need(size * 1.45); doc.text(ln, M, y); y += size * 1.45; } };
   const table = (rows, widths) => {
     doc.setFontSize(11);
@@ -847,7 +1120,10 @@ function buildPDF({ plays, img }) {
   }
   /* Plays */
   for (const { pk, c, r } of plays) {
-    newPage(); title(playL(pk), `${r.P.cat === 'run' ? 'Run Game' : 'Pass Game'} · ${r.P.fam}`);
+    newPage();
+    const qr = img['q-' + pk];
+    if (qr) { const q = 66; doc.addImage(qr, 'PNG', W - M - q, M - 14, q, q); doc.setFont('helvetica', 'bold'); doc.setFontSize(8); doc.setTextColor(...mute); doc.text('Scan for Film', W - M - q / 2, M - 14 + q + 9, { align: 'center' }); }
+    title(playL(pk), `${r.P.cat === 'run' ? 'Run Game' : 'Pass Game'} · ${r.P.fam}`, qr ? CW - 84 : CW);
     doc.setFont('helvetica', 'normal'); doc.setFontSize(11); doc.setTextColor(...mute);
     doc.text(`${formL(c.form)} ${c.strength === 'left' ? 'Left' : 'Right'}${S.exp.defense ? ` vs ${PB.FRONTS[c.front].name}, ${PB.COVERAGES[c.cov].name}` : ''}`, M, y - 8); y += 6;
     if (r.error) { para(r.error); continue; }
@@ -902,7 +1178,10 @@ async function buildPPTX({ plays, img }) {
   }
   /* Plays */
   for (const { pk, c, r } of plays) {
-    sl = pptx.addSlide(); band(sl); kick(sl, `${r.P.cat === 'run' ? 'Run Game' : 'Pass Game'} · ${r.P.fam}`); ttl(sl, playL(pk));
+    sl = pptx.addSlide(); band(sl); kick(sl, `${r.P.cat === 'run' ? 'Run Game' : 'Pass Game'} · ${r.P.fam}`);
+    const qr = img['q-' + pk];
+    if (qr) { sl.addText(playL(pk), { x: 0.5, y: 0.5, w: 7.9, h: 0.6, fontFace: font, fontSize: 28, bold: true, color: ink }); const fu = watchUrl(clipsOf(playFilmKey(pk)).find(qrAble)); sl.addImage({ data: qr, x: 8.75, y: 0.15, w: 0.75, h: 0.75, hyperlink: { url: fu, tooltip: 'Watch the Film' } }); sl.addText('Scan or Click for Film', { x: 8.3, y: 0.9, w: 1.65, h: 0.22, fontFace: font, fontSize: 8, bold: true, color: mute, align: 'center', hyperlink: { url: fu } }); }
+    else ttl(sl, playL(pk));
     if (r.error) { sl.addText(r.error, { x: 0.5, y: 1.3, w: 9, h: 1, fontFace: font, fontSize: 14, color: ink }); continue; }
     sl.addImage({ data: img['p-' + pk], x: 0.5, y: 1.25, w: 5.6, h: 5.6 * 31 / 54 });
     sl.addText(`${formL(c.form)} ${c.strength === 'left' ? 'Left' : 'Right'}${S.exp.defense ? ` vs ${PB.FRONTS[c.front].name}, ${PB.COVERAGES[c.cov].name}` : ''}`, { x: 0.5, y: 4.55, w: 5.6, h: 0.3, fontFace: font, fontSize: 11, color: mute });
@@ -1018,6 +1297,7 @@ document.addEventListener('change', e => {
 
 const start = location.hash.slice(1);
 loadBook();
+loadTeamFilm();
 initTeam();
 go(validView(start) ? start : 'team', false);
 downloads();
