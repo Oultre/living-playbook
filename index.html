@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Living Playbook</title>
+<meta name="theme-color" content="#14213d">
+<meta name="description" content="A living offensive playbook for football coaches. Works offline.">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" type="image/png" href="icons/favicon.png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Playbook">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<header class="top">
+  <div class="mark" id="mark" aria-hidden="true">Y</div>
+  <div class="who"><b id="teamTitle">Your Team</b><span class="small" id="teamSub">Offensive Playbook</span></div>
+  <div class="acts">
+    <button class="btn only-m" id="openNav" aria-haspopup="dialog">Contents</button>
+    <button class="btn hide-m" id="openFile" aria-haspopup="dialog">Team File</button>
+    <button class="btn" id="openExport" aria-haspopup="dialog">Export</button>
+  </div>
+</header>
+<div class="shell">
+  <nav class="side" id="side" aria-label="Playbook contents"></nav>
+  <main class="view" id="view" tabindex="-1"></main>
+</div>
+
+<div class="scrim" id="scrim"></div>
+<section class="sheet" id="sheet" role="dialog" aria-modal="true" aria-labelledby="sheetTitle" aria-hidden="true">
+  <div class="grab"></div>
+  <div class="shead"><h2 id="sheetTitle">Sheet</h2><button class="btn ghost" id="closeSheet">Close</button></div>
+  <div id="sheetBody" class="stack16"></div>
+</section>
+<div class="toast" id="toast" role="status"><span id="toastText"></span><button class="btn" id="toastBtn">Undo</button></div>
+
+<script src="config.js"></script>
+<script src="data.js"></script>
+<script src="engine.js"></script>
+<script src="app.js"></script>
+<script>if ('serviceWorker' in navigator) addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));</script>
+</body>
+</html>
