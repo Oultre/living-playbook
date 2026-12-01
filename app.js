@@ -40,6 +40,11 @@ function sanitize(o) {
     d.cfg[k] = { form: c.form, front: c.front, cov: c.cov, strength: c.strength === 'left' ? 'left' : 'right', outcome: ['give', 'keep', 'pitch'].includes(c.outcome) ? c.outcome : undefined, tag: PB.TAGS[c.tag] && PB.tagFits(c.form, c.tag) ? c.tag : undefined };
   if (o.reps && typeof o.reps === 'object') for (const [k, v] of Object.entries(o.reps)) if (v && Number.isFinite(v.score) && Number.isFinite(v.total)) { d.reps = d.reps || {}; d.reps[k.slice(0, 20)] = { score: v.score, total: v.total, date: str(v.date, 20) }; }
   d.film = sanitizeFilm(o.film);
+  if (o.bookEdits && typeof o.bookEdits === 'object') for (const [k, v] of Object.entries(o.bookEdits).slice(0, 400)) {
+    if (!/^[\w-]{1,20}$/.test(k) || !v || !Array.isArray(v.rows)) continue;
+    d.bookEdits = d.bookEdits || {};
+    d.bookEdits[k] = { rows: v.rows.filter(r => Array.isArray(r)).slice(0, 40).map(r => [str(r[0], 20), str(r[1], 1200)]) };
+  }
   if (typeof o.playerName === 'string') d.playerName = o.playerName.slice(0, 60);
   const x = o.exp || {};
   d.exp = { front: PB.FRONTS[x.front] ? x.front : 'over', cov: PB.COVERAGES[x.cov] ? x.cov : 'c3', defense: x.defense !== false };
@@ -547,6 +552,17 @@ function loadBook() {
   }).catch(() => { bookErr = 'The imported playbook did not load. Check your connection and reload the page.'; if (view.startsWith('book-')) render(); });
 }
 const bookImg = p => (window.PB_IMG && window.PB_IMG[p.img]) || p.img;
+/* Coaches can rewrite a page's assignments. Edits live in the team file; the imported page stays as it was. */
+const rowsOf = p => (S.bookEdits && S.bookEdits[p.id] ? S.bookEdits[p.id].rows : p.rows);
+const isEdited = p => !!(S.bookEdits && S.bookEdits[p.id]);
+function setRows(p, rows) { S.bookEdits = S.bookEdits || {}; S.bookEdits[p.id] = { rows }; save(); }
+function asgEditHTML(p) {
+  const rows = rowsOf(p);
+  return `<div class="card asgedit"><h2>Edit Assignments</h2>
+    <p class="small">Changes save as you type and go out in your team file. The original drawing doesn\u2019t change.</p>
+    <div class="stack16" id="asgRows">${rows.map(([a, b], i) => `<div class="asgrow"><div class="f"><label for="ap${i}">Position</label><input type="text" id="ap${i}" data-ap="${i}" value="${esc(a)}" maxlength="20" autocomplete="off" placeholder="X"></div><div class="f"><label for="at${i}">Assignment</label><textarea id="at${i}" data-at="${i}" rows="2" maxlength="1200">${esc(b)}</textarea></div><button class="btn" data-asgdel="${i}" aria-label="Remove the ${esc(a || 'blank')} row">Remove</button></div>`).join('') || '<p class="small">No rows yet. Add one for each position that has a job.</p>'}</div>
+    <div class="row"><button class="btn" id="asgAdd">Add a Row</button>${isEdited(p) ? '<button class="btn" id="asgReset">Reset to the Original</button>' : ''}</div></div>`;
+}
 const bookCount = n => plural(n, 'Page', 'Pages');
 function bookView(k) {
   const name = esc(CFG.book.name);
@@ -568,17 +584,17 @@ function bookView(k) {
   <div class="card"><div class="bookimg"><img src="${esc(bookImg(p))}" alt="${esc(p.title)} diagram" width="1241" height="702"></div>
   ${p.note ? `<p class="small">${esc(p.note)}</p>` : ''}</div>
   <div class="stack16">
-    <div class="card"><h2>Assignments</h2>${p.rows.length ? `<table class="stack"><thead><tr><th>Position</th><th>Assignment</th></tr></thead><tbody>${p.rows.map(([a, b]) => `<tr><td data-l="Position"><b>${esc(a)}</b></td><td data-l="Assignment">${esc(b)}</td></tr>`).join('')}</tbody></table>` : '<p class="small">This page has no written assignments. The drawing is the whole page.</p>'}</div>
+    ${editing === 'book-' + p.id ? asgEditHTML(p) : `<div class="card"><h2>Assignments</h2>${isEdited(p) ? '<p class="small">Edited by your staff. Reset to the Original brings back the imported version.</p>' : ''}${rowsOf(p).length ? `<table class="stack"><thead><tr><th>Position</th><th>Assignment</th></tr></thead><tbody>${rowsOf(p).map(([a, b]) => `<tr><td data-l="Position"><b>${esc(a)}</b></td><td data-l="Assignment">${esc(b)}</td></tr>`).join('')}</tbody></table>` : '<p class="small">This page has no written assignments yet. Add them with Edit Assignments.</p>'}<div class="row"><button class="btn" id="asgEdit">${rowsOf(p).length ? 'Edit Assignments' : 'Add Assignments'}</button></div></div>`}
     ${filmCardHTML(bookFilmKey(p.id), true)}
     <div class="card"><h2>${m ? 'Closest Library Play' : 'Source'}</h2>
       ${m ? `<p>The library\u2019s animated <b>${esc(playL(m.play))}</b> is the nearest match. It is a teaching version, so check it against your drawing.</p><div class="row"><button class="btn" data-animate="${m.play}" data-form="${m.form || ''}">Animate ${esc(playL(m.play))}</button></div>` : ''}
       <p class="small">Page ${esc(p.id)} of ${esc(BOOK.source)}. Use the arrow keys to move between pages.</p></div>
   </div>
-  <div class="actionbar">${prev ? `<button class="btn" data-go="book-${prev.id}">Previous</button>` : ''}${next ? `<button class="btn main" data-go="book-${next.id}">Next: ${esc(next.title)}</button>` : `<button class="btn main" data-go="book-${p.type === 'play' ? 'plays' : 'forms'}">Back to the List</button>`}</div>`;
+  <div class="actionbar">${editing === 'book-' + p.id ? '<button class="btn main" id="asgDone">Done Editing</button>' : `${prev ? `<button class="btn" data-go="book-${prev.id}">Previous</button>` : ''}${next ? `<button class="btn main" data-go="book-${next.id}">Next: ${esc(next.title)}</button>` : `<button class="btn main" data-go="book-${p.type === 'play' ? 'plays' : 'forms'}">Back to the List</button>`}`}</div>`;
 }
 function bookListHTML(k) {
   const q = bookQ.trim().toLowerCase();
-  const list = (k === 'plays' ? BOOK.plays : BOOK.forms).filter(p => (!bookGroup || p.group === bookGroup) && (!q || (p.title + ' ' + p.vs + ' ' + p.rows.map(r => r.join(' ')).join(' ')).toLowerCase().includes(q)));
+  const list = (k === 'plays' ? BOOK.plays : BOOK.forms).filter(p => (!bookGroup || p.group === bookGroup) && (!q || (p.title + ' ' + p.vs + ' ' + rowsOf(p).map(r => r.join(' ')).join(' ')).toLowerCase().includes(q)));
   if (!list.length) return `<p class="small">Nothing matches that search. Try a play name like Trio or a front like 4-3.</p>`;
   const cnt = {}; for (const p of list) cnt[p.group] = (cnt[p.group] || 0) + 1;
   const groups = Object.keys(cnt).sort((a, b) => (a === 'Specials') - (b === 'Specials') || cnt[b] - cnt[a] || a.localeCompare(b));
@@ -591,8 +607,24 @@ function mountBook(k) {
   $('#bookQ').addEventListener('input', e => { bookQ = e.target.value; draw(); });
   $('#bookG').addEventListener('change', e => { bookGroup = e.target.value; draw(); });
 }
+document.addEventListener('click', e => {
+  if (!view.startsWith('book-') || !BOOK) return;
+  const p = BOOK.byId[view.slice(5)]; if (!p) return;
+  const t = e.target.closest('button'); if (!t) return;
+  if (t.id === 'asgEdit') { editing = view; render(); const f = $('#ap0') || $('#asgAdd'); if (f) f.focus(); }
+  else if (t.id === 'asgDone') { const rows = rowsOf(p).filter(([a, b]) => a.trim() || b.trim()); if (isEdited(p)) setRows(p, rows); editing = null; render(); toast('Assignments saved.'); }
+  else if (t.id === 'asgAdd') { setRows(p, [...rowsOf(p).map(r => [...r]), ['', '']]); render(); const n = rowsOf(p).length - 1; $('#ap' + n).focus(); }
+  else if (t.dataset.asgdel != null) { const before = rowsOf(p).map(r => [...r]), i = +t.dataset.asgdel; setRows(p, before.filter((_, j) => j !== i)); render(); toast(`Removed the ${before[i][0] || 'blank'} row.`, () => { setRows(p, before); render(); }); }
+  else if (t.id === 'asgReset') { const before = S.bookEdits[p.id]; delete S.bookEdits[p.id]; save(); render(); toast('Back to the original assignments.', () => { S.bookEdits[p.id] = before; save(); render(); }); }
+});
+document.addEventListener('input', e => {
+  const t = e.target; if (!view.startsWith('book-') || !BOOK || !(t.dataset.ap || t.dataset.at)) return;
+  const p = BOOK.byId[view.slice(5)]; if (!p) return;
+  const rows = rowsOf(p).map(r => [...r]), i = +(t.dataset.ap || t.dataset.at);
+  if (!rows[i]) return; rows[i][t.dataset.ap != null ? 0 : 1] = t.value; setRows(p, rows);
+});
 document.addEventListener('keydown', e => {
-  if (!view.startsWith('book-') || !BOOK || $('#sheet').classList.contains('open') || /INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName)) return;
+  if (!view.startsWith('book-') || !BOOK || editing === view || $('#sheet').classList.contains('open') || /INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName)) return;
   const p = BOOK.byId[view.slice(5)]; if (!p) return;
   const seq = p.type === 'play' ? BOOK.plays : BOOK.forms, i = seq.indexOf(p);
   if (e.key === 'ArrowRight' && seq[i + 1]) go('book-' + seq[i + 1].id);
@@ -669,11 +701,11 @@ function libRep(pos, force) {
   return null;
 }
 function bookRep(used, useFilm) {
-  const all = BOOK.plays.filter(p => p.rows.length >= 3 && !used.has(p.id));
+  const all = BOOK.plays.filter(p => rowsOf(p).length >= 3 && !used.has(p.id));
   const filmed = useFilm ? all.filter(p => clipsOf(bookFilmKey(p.id)).some(repReady)) : [];
   const pages = [...shuffle(filmed), ...shuffle(all.filter(p => !filmed.includes(p)))];
   for (const p of pages) {
-    const distinct = [...new Map(p.rows.map(r => [r[1].trim(), r])).values()].filter(r => r[1].trim());
+    const distinct = [...new Map(rowsOf(p).map(r => [r[1].trim(), r])).values()].filter(r => r[1].trim());
     if (distinct.length < 3) continue;
     const row = pick(distinct);
     const opts = shuffle([row, ...shuffle(distinct.filter(x => x !== row)).slice(0, 3)]);
