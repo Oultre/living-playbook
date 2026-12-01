@@ -5,10 +5,10 @@
   const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
   const SPEED = { WR: 7, TE: 6.4, RB: 6.6, OL: 3.2, QB: 4.2, DL: 3.8, LB: 5.6, DB: 6.5 };
 
-  function buildOffense(fk, s) {
-    const f = PB.FORMATIONS[fk];
+  function buildOffense(fk, s, tag) {
+    const pos = (tag && PB.tagged(fk, tag)) || PB.tagged(fk);
     const out = PB.LINE.map(([k, x, y]) => ({ id: k, key: k, x: x * s, y, ol: true, kind: 'OL' }));
-    for (const [k, [x, y]] of Object.entries(f.p)) {
+    for (const [k, [x, y]] of Object.entries(pos)) {
       const kind = k === 'Q' ? 'QB' : (k === 'H' || k === 'F' || k === 'T') ? 'RB' : (k === 'Y' || k === 'U') ? 'TE' : 'WR';
       out.push({ id: k, key: k, x: x * s, y, ol: false, kind });
     }
@@ -111,7 +111,7 @@
     const { play: pk, form: fk, strength, front, cov } = cfg;
     const s = strength === 'left' ? -1 : 1;
     const P = PB.PLAYS[pk];
-    const off = buildOffense(fk, s);
+    const off = buildOffense(fk, s, cfg.tag);
     const roles = assignRoles(off, s);
     const def = buildDefense(front, cov, off, roles, s);
     const Q = off.find(p => p.key === 'Q');

@@ -14,7 +14,7 @@ const pagesDefault = () => Object.fromEntries(Object.entries(PB.PAGES).map(([k, 
 function defaults() {
   const T = CFG.team || {};
   return { app: 'living-playbook', v: 1, team: { name: T.name || '', season: T.season || String(new Date().getFullYear() + 1), color: T.color || '#1f5fbf', logo: T.logo || null },
-    system: 'spread', terms: { pos: {}, form: {}, motion: {}, play: {} }, pages: pagesDefault(), plays: [...PB.SYSTEMS.spread.plays], cfg: {}, film: {}, exp: { front: 'over', cov: 'c3', defense: true } };
+    system: 'spread', terms: { pos: {}, form: {}, tag: {}, motion: {}, play: {} }, pages: pagesDefault(), plays: [...PB.SYSTEMS.spread.plays], cfg: {}, film: {}, exp: { front: 'over', cov: 'c3', defense: true } };
 }
 const isHex = c => typeof c === 'string' && /^#[0-9a-f]{6}$/i.test(c);
 const str = (v, max = 4000) => (typeof v === 'string' ? v.slice(0, max) : '');
@@ -27,7 +27,7 @@ function sanitize(o) {
     logoRemoved: t.logoRemoved === true,
     logo: typeof t.logo === 'string' && /^data:image\/(png|jpeg);base64,/.test(t.logo) && t.logo.length < 1.5e6 ? t.logo : null };
   if (PB.SYSTEMS[o.system]) d.system = o.system;
-  for (const g of ['pos', 'form', 'motion', 'play']) {
+  for (const g of ['pos', 'form', 'tag', 'motion', 'play']) {
     const src = (o.terms || {})[g] || {};
     for (const [k, v] of Object.entries(src)) if (typeof v === 'string') d.terms[g][k.slice(0, 20)] = v.slice(0, 60);
   }
@@ -37,7 +37,7 @@ function sanitize(o) {
   }
   if (Array.isArray(o.plays)) d.plays = o.plays.filter(k => PB.PLAYS[k]);
   for (const [k, c] of Object.entries(o.cfg || {})) if (PB.PLAYS[k] && c && PB.FORMATIONS[c.form] && PB.FRONTS[c.front] && PB.COVERAGES[c.cov])
-    d.cfg[k] = { form: c.form, front: c.front, cov: c.cov, strength: c.strength === 'left' ? 'left' : 'right', outcome: ['give', 'keep', 'pitch'].includes(c.outcome) ? c.outcome : undefined };
+    d.cfg[k] = { form: c.form, front: c.front, cov: c.cov, strength: c.strength === 'left' ? 'left' : 'right', outcome: ['give', 'keep', 'pitch'].includes(c.outcome) ? c.outcome : undefined, tag: PB.TAGS[c.tag] && PB.tagFits(c.form, c.tag) ? c.tag : undefined };
   if (o.reps && typeof o.reps === 'object') for (const [k, v] of Object.entries(o.reps)) if (v && Number.isFinite(v.score) && Number.isFinite(v.total)) { d.reps = d.reps || {}; d.reps[k.slice(0, 20)] = { score: v.score, total: v.total, date: str(v.date, 20) }; }
   d.film = sanitizeFilm(o.film);
   if (typeof o.playerName === 'string') d.playerName = o.playerName.slice(0, 60);
@@ -86,6 +86,7 @@ function cleanClip(c) {
   if (k.e != null && k.e <= (k.n != null ? k.n : k.s)) k.e = null;
   if (PB.FORMATIONS[c.f]) k.f = c.f;
   if (c.st === 'left' || c.st === 'right') k.st = c.st;
+  if (PB.TAGS[c.g]) k.g = c.g;
   if (PB.FRONTS[c.d]) k.d = c.d;
   if (PB.COVERAGES[c.c]) k.c = c.c;
   return k;
@@ -228,6 +229,7 @@ function filmSheet(key, idx, isBook) {
       <div class="f"><label for="fmSnap">Snap Time</label><input type="text" id="fmSnap" inputmode="numeric" placeholder="1:24" value="${esc(c && c.n != null ? fmtTime(c.n) : '')}" aria-describedby="fmSnapMsg"><p class="small" id="fmSnapMsg">The moment the ball is snapped.</p></div>
       ${pk ? `<p class="small">Set the look on the film so the question matches what the player sees.</p>
       <div class="grid2"><div class="f"><label for="fmForm">Formation</label><select id="fmForm">${opt(PB.FORMATIONS, (c && c.f) || base.form, formL)}</select></div>
+      <div class="f"><label for="fmTag">Tag</label><select id="fmTag"><option value="">No Tag</option>${PB.TAG_ORDER.map(t => `<option value="${t}" ${c && c.g === t ? 'selected' : ''}>${esc(tagL(t))}</option>`).join('')}</select></div>
       <div class="f"><label for="fmStr">Strength</label><select id="fmStr"><option value="right" ${(c && c.st) !== 'left' ? 'selected' : ''}>Right</option><option value="left" ${(c && c.st) === 'left' ? 'selected' : ''}>Left</option></select></div>
       <div class="f"><label for="fmFront">Front</label><select id="fmFront">${anyOpt(PB.FRONTS, c && c.d)}</select></div>
       <div class="f"><label for="fmCov">Coverage</label><select id="fmCov">${anyOpt(PB.COVERAGES, c && c.c)}</select></div></div>` : ''}
@@ -250,6 +252,7 @@ function filmSheet(key, idx, isBook) {
       mark('fmStart', Number.isNaN(s) ? bad : '');
       mark('fmSnap', Number.isNaN(n) ? bad : n != null && s != null && !Number.isNaN(s) && n < s ? 'The snap can\u2019t come before the start time.' : '');
       mark('fmEnd', Number.isNaN(e) ? bad : e != null && !Number.isNaN(n) && e <= (n != null ? n : (s || 0)) ? 'The end has to come after the start and the snap.' : '');
+      if (pk && $('#fmTag').value && !PB.tagFits($('#fmForm').value, $('#fmTag').value)) { $('#fmTag').setAttribute('aria-invalid', 'true'); $('#fmMsg').innerHTML = `<p class="err">${esc(tagL($('#fmTag').value))} doesn\u2019t fit ${esc(formL($('#fmForm').value))}. Pick another tag or formation.</p>`; $('#fmTag').focus(); return; }
       if (errs.length) { $('#fmMsg').innerHTML = `<p class="err">Fix the ${errs.length === 1 ? 'field' : 'fields'} marked above.</p>`; $('#' + errs[0]).focus(); return; }
       if (dev) {
         if (devFile) {
@@ -261,7 +264,7 @@ function filmSheet(key, idx, isBook) {
         }
         u = devId;
       } else if (devId) { vdel(devId.slice(7)); }
-      const clip = cleanClip({ u, t: $('#fmLabel').value, s: s || 0, n, e, f: pk ? $('#fmForm').value : undefined, st: pk ? $('#fmStr').value : undefined, d: pk ? $('#fmFront').value : undefined, c: pk ? $('#fmCov').value : undefined });
+      const clip = cleanClip({ u, t: $('#fmLabel').value, s: s || 0, n, e, f: pk ? $('#fmForm').value : undefined, g: pk ? $('#fmTag').value : undefined, st: pk ? $('#fmStr').value : undefined, d: pk ? $('#fmFront').value : undefined, c: pk ? $('#fmCov').value : undefined });
       S.film = S.film || {}; const l = [...userClips(key)];
       if (c) l[idx] = clip; else l.push(clip);
       S.film[key] = l.slice(0, FILM_MAX); filmOpen[key] = teamClips(key).length + (c ? idx : l.length - 1); save();
@@ -314,6 +317,8 @@ const posL = k => (S.terms.pos[k] || '').trim() || k;
 const formL = k => (S.terms.form[k] || '').trim() || PB.FORMATIONS[k].name;
 const motL = k => (S.terms.motion[k] || '').trim() || PB.MOTIONS[k].name;
 const playL = k => (S.terms.play[k] || '').trim() || PB.PLAYS[k].name;
+const tagL = k => ((S.terms.tag || {})[k] || '').trim() || PB.TAGS[k].name;
+const lookL = c => `${formL(c.form)} ${c.strength === 'left' ? 'Left' : 'Right'}${c.tag && PB.TAGS[c.tag] ? ' ' + tagL(c.tag) : ''}`;
 const tok = t => esc(t).replace(/\{([A-Z]{1,2})\}/g, (m, k) => POSKEYS.includes(k) ? esc(posL(k)) : m);
 const plain = t => String(t).replace(/\{([A-Z]{1,2})\}/g, (m, k) => POSKEYS.includes(k) ? posL(k) : m);
 const PR = new Intl.PluralRules('en-US');
@@ -384,6 +389,35 @@ function motionSVG(mk) {
   const head = `<path d="M${b[0]} ${-b[1]} L${bx - uy * 0.5} ${-(by + ux * 0.5)} L${bx + uy * 0.5} ${-(by - ux * 0.5)} Z" fill="#ffd23f"/>`;
   return offOnlySVG(m.base, `<path d="${d}" fill="none" stroke="#ffd23f" stroke-width=".3" stroke-dasharray=".7 .45"/>${head}`, '-27 -9 54 13');
 }
+/* A tag drawn on the first formation it fits: ghost rings where players started, arrows to where the tag puts them. */
+const TAG_BASE = ['trey', 'doubles', 'trips', 'pistol', 'singleback', 'ace', 'empty', 'flexbone', 'bunch', 'wide'];
+const tagBase = k => TAG_BASE.find(f => PB.tagFits(f, k));
+/* Frame each tag on the part of the field it changes, so the move reads at thumbnail size. */
+function tagFrame(k) {
+  const fk = tagBase(k); if (!fk) return { x: -27, w: 54 };
+  const from = PB.tagged(fk), to = PB.tagged(fk, k), xs = [-5, 5];
+  for (const key of Object.keys(to)) if (Math.hypot(to[key][0] - from[key][0], to[key][1] - from[key][1]) >= 0.5) xs.push(from[key][0], to[key][0]);
+  let a = Math.max(-27, Math.min(...xs) - 3), b = Math.min(27, Math.max(...xs) + 3);
+  if (b - a < 30) { const m = (a + b) / 2; a = Math.max(-27, m - 15); b = Math.min(27, a + 30); a = b - 30; }
+  for (const [x] of Object.values(to)) { if (x > b - 1.3 && x < b + 2) b = Math.min(27, x + 2.5); if (x < a + 1.3 && x > a - 2) a = Math.max(-27, x - 2.5); }
+  return { x: a, w: b - a };
+}
+function tagSVG(k) {
+  const fk = tagBase(k); if (!fk) return '';
+  const from = PB.tagged(fk), to = PB.tagged(fk, k), fr = tagFrame(k);
+  let s = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${fr.x} -5 ${fr.w} 13" role="img" aria-label="${esc(formL(fk))} Right ${esc(tagL(k))}">${E.fieldSVG()}`;
+  for (const key of Object.keys(to)) {
+    const [x0, y0] = from[key], [x1, y1] = to[key];
+    if (Math.hypot(x1 - x0, y1 - y0) < 0.5) continue;
+    s += `<circle cx="${x0}" cy="${-y0}" r="1.05" fill="none" stroke="#ffffff" stroke-opacity=".55" stroke-width=".18" stroke-dasharray=".4 .3"/>`;
+    const dx = x1 - x0, dy = -(y1 - y0), L = Math.hypot(dx, dy), ux = dx / L, uy = dy / L, ex = x1 - ux * 1.25, ey = -y1 - uy * 1.25, sx = x0 + ux * 1.15, sy = -y0 + uy * 1.15;
+    if (L > 2.6) s += `<path d="M${sx} ${sy} L${ex} ${ey}" stroke="#ffd23f" stroke-width=".25" fill="none"/><path d="M${ex + ux * 0.7} ${ey + uy * 0.7} L${ex - uy * 0.45} ${ey + ux * 0.45} L${ex + uy * 0.45} ${ey - ux * 0.45} Z" fill="#ffd23f"/>`;
+  }
+  const off = E.buildOffense(fk, 1, k);
+  for (const o of off) s += E.chip(o, posL(o.key), o.x, o.y);
+  return s + `<ellipse cx="0" cy="-0.55" rx=".55" ry=".35" fill="#8a4b22" stroke="#fff" stroke-width=".08"/></svg>`;
+}
+const tagFitsList = k => Object.keys(PB.FORMATIONS).filter(f => PB.tagFits(f, k)).map(formL);
 function playSVG(r, defense = true) { return E.staticSVG(r, posL, { defense, aria: `${playL(r.cfg.play)} diagram` }); }
 
 /* ---------- Views ---------- */
@@ -439,6 +473,7 @@ function termsView() {
   <div class="card"><span class="lbl">Sample Call with Your Words</span><div class="callbox" id="callbox">${esc(callText())}</div></div>
   ${termTable('Positions', PB.POSITIONS.map(([k, d]) => termRow('pos', k, k, d)).join(''))}
   ${termTable('Formations', Object.entries(PB.FORMATIONS).map(([k, f]) => termRow('form', k, f.name, f.note)).join(''))}
+  ${termTable('Formation Tags', PB.TAG_ORDER.map(k => termRow('tag', k, PB.TAGS[k].name, PB.TAGS[k].note)).join(''))}
   ${termTable('Motions and Shifts', Object.entries(PB.MOTIONS).map(([k, m]) => termRow('motion', k, m.name)).join(''))}
   ${termTable('Plays', PB.ALL_PLAYS.map(k => termRow('play', k, PB.PLAYS[k].name, PB.PLAYS[k].fam + (S.plays.includes(k) ? ' · In Your Book' : ''))).join(''))}
   <div class="row"><button class="btn" id="resetTerms">Reset to ${esc(sysName())} Names</button></div>
@@ -449,6 +484,8 @@ function pageView(k) {
   const P = PB.PAGES[k], blocks = S.pages[k];
   const extra = k === 'formations'
     ? `<section class="stack16"><h2>Our Formations</h2><div class="thumbs">${Object.keys(PB.FORMATIONS).map(f => `<div class="thumb card"><div class="fieldwrap" style="aspect-ratio:54/12">${offOnlySVG(f)}</div><h3>${esc(formL(f))}</h3><p class="small">${esc(PB.FORMATIONS[f].note)}. Shown right.</p></div>`).join('')}</div></section>`
+    : k === 'tags'
+      ? `<section class="stack16"><h2>Our Tags</h2><div class="thumbs">${PB.TAG_ORDER.map(t => `<div class="thumb card"><div class="fieldwrap" style="aspect-ratio:${tagFrame(t).w}/13">${tagSVG(t)}</div><h3>${esc(tagL(t))}</h3><p class="small">${esc(PB.TAGS[t].note)}</p><p class="small">Shown from ${esc(formL(tagBase(t)))} Right. Fits: ${esc(tagFitsList(t).join(', '))}.</p></div>`).join('')}</div></section>`
     : k === 'motions'
       ? `<section class="stack16"><h2>Our Motions</h2><div class="thumbs">${Object.keys(PB.MOTIONS).map(m => `<div class="thumb card"><div class="fieldwrap" style="aspect-ratio:54/13">${motionSVG(m)}</div><h3>${esc(motL(m))}</h3><p class="small">${tok(PB.MOTIONS[m].note.replace(/^Slot/, '{S}'))} Shown from ${esc(formL(PB.MOTIONS[m].base))} Right.</p></div>`).join('')}</div></section>` : '';
   if (editing === k) {
@@ -481,6 +518,7 @@ function playView(pk) {
   <div class="card">
     <div class="controls">
       <div class="f"><label for="cForm">Formation</label><select id="cForm">${opt(PB.FORMATIONS, c.form, formL)}</select></div>
+      <div class="f"><label for="cTag">Tag</label><select id="cTag" aria-describedby="tagHelp"><option value="">No Tag</option>${PB.TAG_ORDER.map(k => { const ok = PB.tagFits(c.form, k); return `<option value="${k}" ${k === c.tag ? 'selected' : ''} ${ok ? '' : 'disabled'}>${esc(tagL(k))}${ok ? '' : ' (Doesn\u2019t Fit)'}</option>`; }).join('')}</select><span class="small" id="tagHelp" hidden>Tags that don\u2019t fit ${esc(formL(c.form))} are grayed out.</span></div>
       <div class="f"><span class="lbl" id="strLbl">Strength</span><div class="seg" role="group" aria-labelledby="strLbl"><button data-str="right" aria-pressed="${c.strength === 'right'}">Right</button><button data-str="left" aria-pressed="${c.strength === 'left'}">Left</button></div></div>
       <div class="f"><label for="cFront">Front</label><select id="cFront">${opt(PB.FRONTS, c.front)}</select></div>
       <div class="f"><label for="cCov">Coverage</label><select id="cCov">${opt(PB.COVERAGES, c.cov)}</select></div>
@@ -581,20 +619,21 @@ const pick = a => a[Math.floor(Math.random() * a.length)];
 const posName = k => OL_KEYS.includes(k) ? ({ LT: 'Left Tackle', LG: 'Left Guard', C: 'Center', RG: 'Right Guard', RT: 'Right Tackle' })[k] : `${posL(k)} (${({ Q: 'Quarterback', H: 'Running Back', F: 'Fullback', T: 'Tailback', X: 'Split End', Z: 'Flanker', Y: 'Tight End', S: 'Slot', W: 'Second Slot', U: 'Second Tight End' })[k] || k})`;
 const defName = d => `${d.label}${d.key ? '' : ''}`;
 const filmPlays = () => S.plays.filter(pk => clipsOf(playFilmKey(pk)).some(repReady));
-function libRep(pos, useFilm) {
-  const withFilm = useFilm ? filmPlays() : [];
-  for (let tries = 0; tries < 60; tries++) {
-    const pk = pick(withFilm.length && tries < 40 ? withFilm : S.plays); if (!pk) return null;
+/* force = { pk, clip } builds a rep for that play from that film clip; otherwise a diagram rep from any play. */
+function libRep(pos, force) {
+  for (let tries = 0; tries < (force ? 12 : 60); tries++) {
+    const pk = force ? force.pk : pick(S.plays); if (!pk) return null;
     const P = PB.PLAYS[pk], base = cfgOf(pk);
-    const film = useFilm ? pick(clipsOf(playFilmKey(pk)).filter(repReady)) || null : null;
+    const film = force ? force.clip : null;
     const c = { play: pk, form: base.form, strength: pick(['right', 'left']), front: pick(Object.keys(PB.FRONTS)), cov: pick(Object.keys(PB.COVERAGES)), outcome: pick(['give', 'keep', 'pitch']) };
-    if (film) { c.form = film.f || base.form; c.strength = film.st || base.strength || 'right'; if (film.d) c.front = film.d; if (film.c) c.cov = film.c; }
+    if (base.tag && PB.tagFits(c.form, base.tag)) c.tag = base.tag;
+    if (film) { c.form = film.f || base.form; c.tag = PB.tagFits(c.form, film.g) && film.g ? film.g : undefined; c.strength = film.st || base.strength || 'right'; if (film.d) c.front = film.d; if (film.c) c.cov = film.c; }
     const r = E.plan(c);
     r.film = film;
     if (r.error) continue;
     const me = r.off.find(o => o.key === pos);
     if (!me) continue;
-    const ctx = `${formL(c.form)} ${c.strength === 'left' ? 'Left' : 'Right'} vs. ${PB.FRONTS[c.front].name}, ${PB.COVERAGES[c.cov].name}`;
+    const ctx = `${lookL(c)} vs. ${PB.FRONTS[c.front].name}, ${PB.COVERAGES[c.cov].name}`;
     if (P.cat === 'run' && pos !== 'Q' && (me === r.ballCarrier || me === r.pitchMan || me === r.diveBack || (me.route === 'carry'))) {
       const opt = P.option, pitchMe = me === r.pitchMan && opt === 'triple';
       const job = pitchMe ? 'triplePitch' : opt === 'triple' ? 'tripleDive' : (opt || pk);
@@ -644,8 +683,12 @@ function bookRep(used, useFilm) {
 }
 function startReps(mode, pos, n, film) {
   const list = [], used = new Set();
+  if (mode !== 'book' && film) {
+    const pairs = shuffle(S.plays.flatMap(pk => clipsOf(playFilmKey(pk)).filter(repReady).map(clip => ({ pk, clip }))));
+    for (const f of pairs) { if (list.length >= n) break; const rep = libRep(pos, f); if (rep) { rep.film = f.clip; list.push(rep); } }
+  }
   for (let k = 0; k < n * 3 && list.length < n; k++) {
-    const rep = mode === 'book' ? bookRep(used, film) : libRep(pos, film);
+    const rep = mode === 'book' ? bookRep(used, film) : libRep(pos, null);
     if (!rep) break;
     if (rep.r && rep.r.film) rep.film = rep.r.film;
     if (rep.page) used.add(rep.page.id);
@@ -876,7 +919,7 @@ function mountPlay(pk) {
   const head = P.cat === 'pass' ? '<tr><th>Number</th><th>Player</th><th>Route</th></tr>' : '<tr><th>Who</th><th>Rule</th></tr>';
   info.innerHTML = `<div class="card"><h2>${P.cat === 'pass' ? 'Routes by Number' : 'Blocking Rules'}</h2><p>${tok(P.note)}</p><table class="stack"><thead>${head}</thead><tbody>${rows}</tbody></table></div>
     <div class="card"><h2>${P.cat === 'pass' ? 'Read vs. ' + esc(PB.COVERAGES[c.cov].name) : 'The Read'}</h2><div class="readbox"><p>${tok(P.cat === 'pass' ? cur.readText : P.read)}</p>${P.option ? `<p><b>Shown:</b> ${esc(P.outcomes[cur.outcome])}</p>` : ''}</div>
-    <p class="small">${esc(formL(c.form))} ${c.strength === 'left' ? 'Left' : 'Right'} vs ${esc(PB.FRONTS[c.front].name)}, ${esc(PB.COVERAGES[c.cov].name)}. ${esc(PB.FRONTS[c.front].note)} ${esc(PB.COVERAGES[c.cov].note)}</p>
+    <p class="small">${esc(lookL(c))} vs ${esc(PB.FRONTS[c.front].name)}, ${esc(PB.COVERAGES[c.cov].name)}. ${esc(PB.FRONTS[c.front].note)} ${esc(PB.COVERAGES[c.cov].note)}</p>
     <p class="small">Simplified teaching drawing. Check it against your own football before it goes in front of players.</p></div>`;
 }
 function liveSVG(r, nar) {
@@ -1046,6 +1089,7 @@ async function bookContent(progress) {
   let n = 0; const total = plays.length + Object.keys(PB.FORMATIONS).length + Object.keys(PB.MOTIONS).length;
   for (const f of Object.keys(PB.FORMATIONS)) { img['f-' + f] = await svgToPng(offOnlySVG(f), 1080, 240); progress(++n, total); }
   for (const m of Object.keys(PB.MOTIONS)) { img['m-' + m] = await svgToPng(motionSVG(m), 1080, 260); progress(++n, total); }
+  for (const t of PB.TAG_ORDER) { if (tagBase(t)) img['t-' + t] = await svgToPng(tagSVG(t), 1080, Math.round(1080 * 13 / tagFrame(t).w)); }
   for (const p of plays) { if (!p.r.error) img['p-' + p.pk] = await svgToPng(playSVG(p.r, S.exp.defense), 1620, 930); progress(++n, total); }
   for (const p of plays) { const c = clipsOf(playFilmKey(p.pk)).find(qrAble); if (c) { try { img['q-' + p.pk] = qrPng(watchUrl(c), 330); } catch (e) { } } }
   return { plays, img };
@@ -1112,6 +1156,7 @@ function buildPDF({ plays, img }) {
     newPage(); title(p.name, 'Front of the Book');
     for (const [h, t] of p.blocks) { need(40); para(h, 13, true); y += 2; para(t); y += 12; }
     if (p.k === 'formations') { y += 8; let col = 0; for (const f of Object.keys(PB.FORMATIONS)) { const w = (CW - 16) / 2, h = w * 12 / 54 + 30; if (col === 0) need(h); doc.addImage(img['f-' + f], 'PNG', M + col * (w + 16), y, w, w * 12 / 54); doc.setFont('helvetica', 'bold'); doc.setFontSize(11); doc.setTextColor(...ink); doc.text(formL(f), M + col * (w + 16), y + w * 12 / 54 + 15); col++; if (col === 2) { col = 0; y += h; } } if (col) y += (CW - 16) / 2 * 12 / 54 + 30; }
+    if (p.k === 'tags') { y += 8; for (const t of PB.TAG_ORDER) { if (!img['t-' + t]) continue; const h = Math.min(CW * 0.6 * 13 / tagFrame(t).w, 76), w = CW * 0.6, iw = h * tagFrame(t).w / 13; need(h + 36); doc.addImage(img['t-' + t], 'PNG', M, y, iw, h); doc.setFont('helvetica', 'bold'); doc.setFontSize(12); doc.setTextColor(...ink); doc.text(tagL(t), M + w + 16, y + 14); doc.setFont('helvetica', 'normal'); doc.setFontSize(10); doc.text(doc.splitTextToSize(PB.TAGS[t].note, CW - w - 16), M + w + 16, y + 30); y += h + 20; } }
     if (p.k === 'motions') { y += 8; for (const m of Object.keys(PB.MOTIONS)) { const w = CW * 0.6, h = w * 13 / 54; need(h + 36); doc.addImage(img['m-' + m], 'PNG', M, y, w, h); doc.setFont('helvetica', 'bold'); doc.setFontSize(12); doc.setTextColor(...ink); doc.text(motL(m), M + w + 16, y + 14); doc.setFont('helvetica', 'normal'); doc.setFontSize(11); doc.text(doc.splitTextToSize(plain(PB.MOTIONS[m].note.replace(/^Slot/, '{S}')), CW - w - 16), M + w + 16, y + 30); y += h + 20; } }
     if (p.k === 'philosophy') {
       newPage(); title('Terminology', 'Front of the Book');
@@ -1125,7 +1170,7 @@ function buildPDF({ plays, img }) {
     if (qr) { const q = 66; doc.addImage(qr, 'PNG', W - M - q, M - 14, q, q); doc.setFont('helvetica', 'bold'); doc.setFontSize(8); doc.setTextColor(...mute); doc.text('Scan for Film', W - M - q / 2, M - 14 + q + 9, { align: 'center' }); }
     title(playL(pk), `${r.P.cat === 'run' ? 'Run Game' : 'Pass Game'} · ${r.P.fam}`, qr ? CW - 84 : CW);
     doc.setFont('helvetica', 'normal'); doc.setFontSize(11); doc.setTextColor(...mute);
-    doc.text(`${formL(c.form)} ${c.strength === 'left' ? 'Left' : 'Right'}${S.exp.defense ? ` vs ${PB.FRONTS[c.front].name}, ${PB.COVERAGES[c.cov].name}` : ''}`, M, y - 8); y += 6;
+    doc.text(`${lookL(c)}${S.exp.defense ? ` vs ${PB.FRONTS[c.front].name}, ${PB.COVERAGES[c.cov].name}` : ''}`, M, y - 8); y += 6;
     if (r.error) { para(r.error); continue; }
     const h = CW * 31 / 54; doc.addImage(img['p-' + pk], 'PNG', M, y, CW, h); y += h + 18;
     para(plain(r.P.note)); y += 8;
@@ -1160,6 +1205,13 @@ async function buildPPTX({ plays, img }) {
         ks.slice(pg, pg + 6).forEach((f, i) => { const x = 0.5 + (i % 2) * 4.6, y = 1.25 + Math.floor(i / 2) * 1.4; sl.addImage({ data: img['f-' + f], x, y, w: 4.4, h: 4.4 * 12 / 54 }); sl.addText(formL(f), { x, y: y + 1.0, w: 4.4, h: 0.3, fontFace: font, fontSize: 12, bold: true, color: ink }); });
       }
     }
+    if (p.k === 'tags') {
+      const ks = PB.TAG_ORDER.filter(t => img['t-' + t]);
+      for (let pg = 0; pg < ks.length; pg += 4) {
+        sl = pptx.addSlide(); band(sl); kick(sl, 'Front of the Book'); ttl(sl, 'Our Formation Tags');
+        ks.slice(pg, pg + 4).forEach((t, i) => { const x = 0.5 + (i % 2) * 4.6, y = 1.25 + Math.floor(i / 2) * 2.1; const ih = Math.min(1.05, 4.4 * 13 / tagFrame(t).w), iw = ih * tagFrame(t).w / 13; sl.addImage({ data: img['t-' + t], x, y, w: iw, h: ih }); sl.addText([{ text: tagL(t) + '  ', options: { bold: true } }, { text: PB.TAGS[t].note }], { x, y: y + 1.1, w: 4.4, h: 0.85, fontFace: font, fontSize: 11, color: ink, valign: 'top', fit: 'shrink' }); });
+      }
+    }
     if (p.k === 'motions') {
       const ks = Object.keys(PB.MOTIONS);
       for (let pg = 0; pg < ks.length; pg += 4) {
@@ -1184,7 +1236,7 @@ async function buildPPTX({ plays, img }) {
     else ttl(sl, playL(pk));
     if (r.error) { sl.addText(r.error, { x: 0.5, y: 1.3, w: 9, h: 1, fontFace: font, fontSize: 14, color: ink }); continue; }
     sl.addImage({ data: img['p-' + pk], x: 0.5, y: 1.25, w: 5.6, h: 5.6 * 31 / 54 });
-    sl.addText(`${formL(c.form)} ${c.strength === 'left' ? 'Left' : 'Right'}${S.exp.defense ? ` vs ${PB.FRONTS[c.front].name}, ${PB.COVERAGES[c.cov].name}` : ''}`, { x: 0.5, y: 4.55, w: 5.6, h: 0.3, fontFace: font, fontSize: 11, color: mute });
+    sl.addText(`${lookL(c)}${S.exp.defense ? ` vs ${PB.FRONTS[c.front].name}, ${PB.COVERAGES[c.cov].name}` : ''}`, { x: 0.5, y: 4.55, w: 5.6, h: 0.3, fontFace: font, fontSize: 11, color: mute });
     const rows = playRows(r).map(rw => rw.map(t => ({ text: t })));
     sl.addText(plain(r.P.note), { x: 6.3, y: 1.2, w: 3.2, h: 0.9, fontFace: font, fontSize: 11, color: ink, valign: 'top', fit: 'shrink' });
     sl.addTable(rows, { x: 6.3, y: 2.15, w: 3.2, fontFace: font, fontSize: 8, color: ink, border: { type: 'solid', pt: 0.5, color: 'DDE1DA' }, autoPage: false });
@@ -1218,7 +1270,7 @@ document.addEventListener('click', e => {
   if (t.dataset.go) { if ($('#sheet').classList.contains('open')) closeSheet(); go(t.dataset.go); return; }
   if (t.dataset.sys) {
     const k = t.dataset.sys, prev = clone(S), P = PB.SYSTEMS[k];
-    S.system = k; S.plays = [...P.plays]; S.terms = { pos: { ...(P.terms.pos || {}) }, form: { ...(P.terms.form || {}) }, motion: { ...(P.terms.motion || {}) }, play: { ...(P.terms.play || {}) } };
+    S.system = k; S.plays = [...P.plays]; S.terms = { pos: { ...(P.terms.pos || {}) }, form: { ...(P.terms.form || {}) }, tag: { ...(P.terms.tag || {}) }, motion: { ...(P.terms.motion || {}) }, play: { ...(P.terms.play || {}) } };
     save(); render(); toast(`Loaded ${P.name} names and plays`, () => { S = prev; save(); render(); }); return;
   }
   if (t.dataset.animate) { const k = t.dataset.animate; if (t.dataset.form) S.cfg[k] = { ...cfgOf(k), form: t.dataset.form }; save(); go('play-' + k); return; }
@@ -1233,7 +1285,7 @@ document.addEventListener('click', e => {
     case 'closeSheet': closeSheet(); break;
     case 'toastBtn': if (toastUndo) toastUndo(); $('#toast').classList.remove('show'); break;
     case 'rmLogo': S.team.logo = null; S.team.logoRemoved = true; save(); render(); break;
-    case 'resetTerms': { const prev = clone(S.terms), P = PB.SYSTEMS[S.system]; S.terms = { pos: { ...(P.terms.pos || {}) }, form: { ...(P.terms.form || {}) }, motion: {}, play: { ...(P.terms.play || {}) } }; save(); render(); toast('Names reset', () => { S.terms = prev; save(); render(); }); break; }
+    case 'resetTerms': { const prev = clone(S.terms), P = PB.SYSTEMS[S.system]; S.terms = { pos: { ...(P.terms.pos || {}) }, form: { ...(P.terms.form || {}) }, tag: { ...(P.terms.tag || {}) }, motion: {}, play: { ...(P.terms.play || {}) } }; save(); render(); toast('Names reset', () => { S.terms = prev; save(); render(); }); break; }
     case 'editPage': editing = view; render(); break;
     case 'doneEdit': editing = null; render(); break;
     case 'addBlock': S.pages[editing].push(['New section', '']); save(); render(); { const i = S.pages[editing].length - 1; const el = $('#bh' + i); if (el) { el.focus(); el.select(); } } break;
@@ -1283,7 +1335,8 @@ document.addEventListener('input', e => {
 document.addEventListener('change', e => {
   const t = e.target;
   if (t.id === 'tLogo') readLogo(t.files[0], $('#logoMsg'));
-  else if (t.id === 'cForm') setCfg(view.slice(5), { form: t.value });
+  else if (t.id === 'cForm') { const pk = view.slice(5), had = cfgOf(pk).tag, keep = had && PB.tagFits(t.value, had); S.cfg[pk] = { ...cfgOf(pk), form: t.value, tag: keep ? had : undefined }; save(); render(); if (had && !keep) toast(`${tagL(had)} doesn\u2019t fit ${formL(t.value)}, so the tag was taken off.`); $('#cForm') && $('#cForm').focus(); }
+  else if (t.id === 'cTag') setCfg(view.slice(5), { tag: t.value || undefined });
   else if (t.id === 'cFront') setCfg(view.slice(5), { front: t.value });
   else if (t.id === 'cCov') setCfg(view.slice(5), { cov: t.value });
   else if (t.dataset.lib) {

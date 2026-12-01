@@ -24,6 +24,42 @@ PB.FORMATIONS = {
   flexbone: { name: 'Flexbone', note: 'Under center, fullback at 5 yards, two slotbacks just off the tackles', p: { X: [-17, -1], W: [-6, -1.9], S: [6, -1.9], Z: [17, -1], Q: [0, -1.6], F: [0, -5.5] } }
 };
 
+/* Formation tags: small changes to a formation's alignment, written strength right.
+   Each takes a copy of the formation's positions (key -> [x, y]) and returns it changed, or null if the tag does not fit. */
+(function () {
+  const isBack = ([x, y]) => Math.abs(x) < 4 && y < -3;
+  const recv = p => Object.entries(p).filter(([k, v]) => k !== 'Q' && !isBack(v));
+  const attached = ([x, y]) => y > -1.35 && Math.abs(x) < 8;
+  const strong = p => recv(p).filter(([, v]) => v[0] > 0).sort((a, b) => b[1][0] - a[1][0]);
+  const loose = p => strong(p).filter(([, v]) => !attached(v));
+  const te = p => strong(p).find(([, v]) => attached(v));
+  PB.TAGS = {
+    nasty: { name: 'Nasty', note: 'The outside receiver to the strength cuts his split to a few yards outside the next man in. Good for crack blocks and run support.',
+      apply(p) { const l = loose(p), o = l[0]; if (!o || o[1][0] < 12) return null; const inner = l[1] ? l[1][1][0] : (te(p) ? te(p)[1][0] : 4); const x = Math.max(inner + 3.5, 9.5); if (x >= o[1][0] - 1) return null; p[o[0]] = [x, o[1][1]]; return p; } },
+    tight: { name: 'Tight', note: 'Every receiver cuts his split about in half. Condensed sets for crack blocks, rubs, and room to break outside.',
+      apply(p) { let moved = false; for (const [k, [x, y]] of recv(p)) if (Math.abs(x) > 11) { p[k] = [Math.sign(x) * (9 + (Math.abs(x) - 9) * 0.5), y]; moved = true; } return moved ? p : null; } },
+    max: { name: 'Max', note: 'Every receiver widens his split toward the sideline. Spreads the defense and opens the box.',
+      apply(p) { let moved = false; for (const [k, [x, y]] of recv(p)) if (Math.abs(x) > 8 && !attached([x, y]) && Math.abs(x) < 22) { p[k] = [Math.sign(x) * Math.min(25, 8 + (Math.abs(x) - 8) * 1.3), y]; moved = true; } return moved ? p : null; } },
+    flex: { name: 'Flex', note: 'The attached tight end to the strength flexes out a few yards and steps off the ball, like a big slot.',
+      apply(p) { const t = te(p); if (!t) return null; const l = loose(p), inner = l.length ? l[l.length - 1][1][0] : 20; p[t[0]] = [Math.max(t[1][0] + 2.5, Math.min(10, inner - 3.5)), -1.7]; return p; } },
+    wing: { name: 'Wing', note: 'The inside receiver to the strength moves into a wing, a yard outside and a yard behind the end of the line. Extra blocker at the point of attack.',
+      apply(p) { const l = loose(p); if (l.length < 1) return null; const w = l[l.length - 1]; if (l.length === 1 && !te(p)) return null; const edge = te(p) ? te(p)[1][0] : 4; p[w[0]] = [edge + 1.4, -2.4]; return p; } },
+    stack: { name: 'Stack', note: 'The two outside receivers to the strength line up one behind the other. Hard to press and gives a free release to the back man.',
+      apply(p) { const l = loose(p); if (l.length < 2) return null; const [o, i] = l; p[i[0]] = [o[1][0] - 0.6, -3.2]; return p; } }
+  };
+  PB.TAG_ORDER = ['nasty', 'tight', 'max', 'flex', 'wing', 'stack'];
+  PB.tagged = (fk, tag) => {
+    const f = PB.FORMATIONS[fk]; if (!f) return null; const p = JSON.parse(JSON.stringify(f.p)); if (!tag) return p;
+    const t = PB.TAGS[tag]; const q = t ? t.apply(p) : null; if (!q) return null;
+    /* A tag fits only if it moves someone at least a yard and leaves nobody on top of anybody else. */
+    if (!Object.keys(q).some(k => Math.hypot(q[k][0] - f.p[k][0], q[k][1] - f.p[k][1]) >= 1)) return null;
+    const pts = Object.values(q).concat(PB.LINE.map(([, x, y]) => [x, y]));
+    for (let i = 0; i < pts.length; i++) for (let j = i + 1; j < pts.length; j++) if (Math.hypot(pts[i][0] - pts[j][0], pts[i][1] - pts[j][1]) < 1.3 && !(Math.abs(pts[i][0]) < 0.1 && Math.abs(pts[j][0]) < 0.1)) return null;
+    return q;
+  };
+  PB.tagFits = (fk, tag) => !tag || !!PB.tagged(fk, tag);
+})();
+
 PB.MOTIONS = {
   jet: { name: 'Jet', note: 'Slot sprints across the formation in front of the back, timed to cross the ball at the snap.', who: 'S', path: [[-5, -1.9], [3, -2], [8, -2.2]], base: 'doubles' },
   orbit: { name: 'Orbit', note: 'Slot loops behind the quarterback to the far side. Sells the jet the other way.', who: 'Y', path: [[6, -4], [0, -7.5], [-6, -6], [-10, -4]], base: 'doubles' },
@@ -210,6 +246,9 @@ PB.PAGES = {
     ['Strength', 'Strength is called right or left and goes to the side of the passing strength or the tight end.'],
     ['Splits', 'Wide receivers split on the numbers unless the play says otherwise. Slots split halfway between the wide receiver and the tackle.'],
     ['Backfield', 'In the gun, the {Q} is at 5 yards and the {H} is next to him, heels at the quarterback’s toes.']] },
+  tags: { name: 'Formation Tags', blocks: [
+    ['What a Tag Is', 'A tag is one word added to the formation call that changes a split or an alignment without learning a new formation. Example: Trey Right Nasty.'],
+    ['Who Listens', 'Only the players the tag moves change anything. Everyone else lines up in the base formation.']] },
   motions: { name: 'Motions and Shifts', blocks: [
     ['Rules', 'Only one player in motion at the snap, moving parallel to the line or away from it. Shifts must be set for a full second before the snap.'],
     ['When to Use Them', 'Motion to find out man or zone, to change the strength, or to get a blocker to a better angle.']] },
@@ -228,4 +267,4 @@ PB.PAGES = {
     ['Scramble', 'Short goes deep, deep comes back, and everyone works to the side the {Q} is rolling to.'],
     ['Blocking', 'Every run play, every receiver has a block. Big plays happen downfield.']] }
 };
-PB.FRONT_ORDER = ['team', 'terms', 'philosophy', 'call', 'formations', 'motions', 'runblock', 'protect', 'receivers'];
+PB.FRONT_ORDER = ['team', 'terms', 'philosophy', 'call', 'formations', 'tags', 'motions', 'runblock', 'protect', 'receivers'];
