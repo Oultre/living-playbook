@@ -100,7 +100,7 @@ function sanitizeFilm(o) {
   const out = {};
   if (!o || typeof o !== 'object') return out;
   for (const [k, list] of Object.entries(o).slice(0, 400)) {
-    if (!Array.isArray(list) || !(PB.PLAYS[k] || /^book:[\w-]{1,20}$/.test(k))) continue;
+    if (!Array.isArray(list) || !(PB.PLAYS[k] || /^(book|route):[\w-]{1,20}$/.test(k))) continue;
     const l = list.map(cleanClip).filter(Boolean).slice(0, FILM_MAX);
     if (l.length) out[k] = l;
   }
@@ -354,6 +354,7 @@ const frontName = k => k === 'team' ? 'Your Team' : k === 'terms' ? 'Terminology
 const bookPlays = cat => S.plays.filter(k => PB.PLAYS[k] && PB.PLAYS[k].cat === cat);
 function order() { return [...PB.FRONT_ORDER, ...bookPlays('run').map(k => 'play-' + k), ...bookPlays('pass').map(k => 'play-' + k), 'library']; }
 function viewName(v) {
+  if (v.startsWith('rt-')) return rtViewName(v.slice(3));
   if (v.startsWith('book-')) { const k = v.slice(5); if (k === 'plays') return 'Plays'; if (k === 'forms') return 'Formations'; const p = BOOK && BOOK.byId[k]; return p ? p.title : 'Page'; }
   return v.startsWith('play-') ? playL(v.slice(5)) : v === 'library' ? 'Play Library' : v === 'reps' ? 'Virtual Reps' : v === 'results' ? (TEAM.coach ? 'Team Results' : 'Your Results') : frontName(v);
 }
@@ -361,6 +362,7 @@ function navHTML() {
   const t = v => `<button class="tab" data-go="${v}" ${v === view ? 'aria-current="page"' : ''}>${esc(viewName(v))}</button>`;
   return `<h3>Front of the Book</h3>${PB.FRONT_ORDER.map(t).join('')}
     ${CFG.book ? `<h3>${esc(CFG.book.name)}</h3><button class="tab" data-go="book-plays" ${view === 'book-plays' ? 'aria-current="page"' : ''}>Plays${BOOK ? `<span class="tag">${BOOK.plays.length}</span>` : ''}</button><button class="tab" data-go="book-forms" ${view === 'book-forms' ? 'aria-current="page"' : ''}>Formations${BOOK ? `<span class="tag">${BOOK.forms.length}</span>` : ''}</button>` : ''}
+    ${CFG.routes ? `<h3>Route Tree</h3>${['split', 'slot'].map(k => `<button class="tab" data-go="rt-${k}" ${view === 'rt-' + k || (view.startsWith('rt-') && RT && RT.byId[view.slice(3)] && RT.byId[view.slice(3)].tree === k) ? 'aria-current="page"' : ''}>${esc(RT && RT.trees[k] ? RT.trees[k].name : k === 'split' ? 'Split Receivers' : 'Slot Receivers')}${RT && RT.trees[k] ? `<span class="tag">${RT.trees[k].routes.length}</span>` : ''}</button>`).join('')}${['split', 'slot'].map(k => `<button class="tab" data-go="rt-${k}-rules" ${view === 'rt-' + k + '-rules' ? 'aria-current="page"' : ''}>${k === 'split' ? 'Split Receiver Rules' : 'Slot Receiver Rules'}</button>`).join('')}` : ''}
     <h3>Run Game</h3>${bookPlays('run').map(k => t('play-' + k)).join('') || '<p class="small">No runs yet</p>'}
     <h3>Pass Game</h3>${bookPlays('pass').map(k => t('play-' + k)).join('') || '<p class="small">No passes yet</p>'}
     <h3>Plays</h3><button class="tab" data-go="library" ${view === 'library' ? 'aria-current="page"' : ''}>Play Library<span class="tag">${S.plays.length} of ${PB.ALL_PLAYS.length}</span></button><button class="tab" data-go="reps" ${view === 'reps' ? 'aria-current="page"' : ''}>Virtual Reps</button>${CFG.teamResults ? `<button class="tab" data-go="results" ${view === 'results' ? 'aria-current="page"' : ''}>${TEAM.coach ? 'Team Results' : 'Your Results'}</button>` : ''}`;
@@ -368,7 +370,7 @@ function navHTML() {
 function renderNav() { $('#side').innerHTML = navHTML(); }
 
 let view = 'team';
-function validView(v) { return PB.FRONT_ORDER.includes(v) || v === 'library' || v === 'reps' || (v === 'results' && !!CFG.teamResults) || (v.startsWith('play-') && PB.PLAYS[v.slice(5)]) || (!!CFG.book && /^book-(plays|forms|\d+)$/.test(v)); }
+function validView(v) { return PB.FRONT_ORDER.includes(v) || v === 'library' || v === 'reps' || (v === 'results' && !!CFG.teamResults) || (v.startsWith('play-') && PB.PLAYS[v.slice(5)]) || (!!CFG.book && /^book-(plays|forms|\d+)$/.test(v)) || (!!CFG.routes && /^rt-[\w-]{1,30}$/.test(v)); }
 function go(v, push = true) {
   if (!validView(v)) v = 'team';
   stopAnim(); if (v !== 'results') stopTeam(); editing = null; view = v;
@@ -440,6 +442,7 @@ function render() {
   else if (v === 'reps') el.innerHTML = repsView();
   else if (v === 'results') { el.innerHTML = resultsView(); watchTeam(); drawTeam(); }
   else if (v.startsWith('book-')) { el.innerHTML = bookView(v.slice(5)); mountBook(v.slice(5)); }
+  else if (v.startsWith('rt-')) el.innerHTML = rtView(v.slice(3));
   else if (v.startsWith('play-')) { el.innerHTML = playView(v.slice(5)); mountPlay(v.slice(5)); }
   else el.innerHTML = pageView(v);
   document.title = `${viewName(v)} · ${teamName()} Playbook`;
@@ -540,6 +543,93 @@ function playView(pk) {
 }
 
 /* ---------- Imported playbook (CFG.book) ---------- */
+/* ---------- Route tree (CFG.routes) ---------- */
+let RT = null, rtErr = null;
+const rtLabel = r => (r.call ? r.call + ' ' : '') + r.name;
+const LEVELS = { quick: 'Quick', intermediate: 'Intermediate', deep: 'Deep' };
+function loadRoutes() {
+  if (!CFG.routes || RT) return;
+  (window.PB_ROUTES ? Promise.resolve(window.PB_ROUTES) : fetch(CFG.routes.url).then(r => { if (!r.ok) throw new Error(r.status); return r.json(); })).then(d => {
+    const trees = {}, byId = {};
+    for (const k of ['split', 'slot']) {
+      const t = d.trees && d.trees[k]; if (!t) continue;
+      const rows = a => Array.isArray(a) ? a.map(r => Array.isArray(r) ? r.map(x => str(x, 400)) : str(r, 400)) : [];
+      const routes = (t.routes || []).map(r => ({ id: str(r.id, 20).replace(/[^\w]/g, ''), call: str(r.call, 10), name: str(r.name, 40), level: LEVELS[r.level] ? r.level : 'quick', depth: str(r.depth, 40), brk: str(r.brk, 80), tag: str(r.tag, 80),
+        steps: rows(r.steps), stem: str(r.stem, 400), release: str(r.release, 400), leverage: str(r.leverage, 400), img: /^routes\/[\w-]+\.png$/.test(r.img) ? r.img : '', tree: k }));
+      const R = t.rules || {};
+      trees[k] = { key: k, name: str(t.name, 40), note: str(t.note, 200), img: /^routes\/[\w-]+\.png$/.test(t.img) ? t.img : '', routes, rules: { terms: rows(R.terms), release: rows(R.release), musts: rows(R.musts), breaks: rows(R.breaks), leverage: rows(R.leverage) } };
+      for (const r of routes) byId[r.id] = r;
+    }
+    RT = { title: str(d.title, 80), trees, byId };
+    renderNav(); if (view.startsWith('rt-') || view === 'reps') render();
+  }).catch(() => { rtErr = 'The route tree did not load. Check your connection and reload the page.'; if (view.startsWith('rt-')) render(); });
+}
+const rtImg = p => (window.PB_IMG && window.PB_IMG[p]) || p;
+const routeFilmKey = id => 'route:' + id;
+function rtViewName(k) {
+  if (!RT) return 'Route Tree';
+  if (RT.trees[k]) return RT.trees[k].name;
+  if (k.endsWith('-rules') && RT.trees[k.slice(0, -6)]) return RT.trees[k.slice(0, -6)].name.replace(/s$/, '') + ' Rules';
+  const r = RT.byId[k]; return r ? rtLabel(r) : 'Route';
+}
+const lvl = l => `<span class="lvl lvl-${l}">${LEVELS[l]}</span>`;
+function rtView(k) {
+  if (!RT) return `<div class="head"><span class="small">Route Tree</span><h1>Route Tree</h1></div><div class="card">${rtErr ? `<p class="err">${esc(rtErr)}</p>` : '<p class="small">Loading the route tree.</p>'}</div>`;
+  const t = RT.trees[k];
+  if (t) return `<div class="head"><span class="small">Route Tree</span><h1>${esc(t.name.replace(/s$/, ''))} Route Tree</h1><p>${esc(t.note)}</p></div>
+    <div class="card"><div class="rtimg"><img src="${esc(rtImg(t.img))}" alt="${esc(t.name)} route tree diagram" width="1167" height="785"></div></div>
+    <section class="stack16"><h2>Route Calls</h2><div class="card"><table class="stack rtcalls"><thead><tr><th>Call</th><th>Type</th><th>Depth</th><th>Break</th></tr></thead><tbody>${t.routes.map(r => `<tr><td data-l="Call"><button class="linkbtn" data-go="rt-${r.id}">${esc(rtLabel(r))}</button></td><td data-l="Type">${lvl(r.level)}</td><td data-l="Depth">${esc(r.depth)}</td><td data-l="Break">${esc(r.brk)}</td></tr>`).join('')}</tbody></table></div></section>
+    <div class="actionbar"><button class="btn" data-go="rt-${k}-rules">Coaching Rules</button><button class="btn main" data-go="rt-${t.routes[0].id}">Start With ${esc(rtLabel(t.routes[0]))}</button></div>`;
+  if (k.endsWith('-rules') && RT.trees[k.slice(0, -6)]) {
+    const tt = RT.trees[k.slice(0, -6)], R = tt.rules;
+    const table = (h, rows) => `<table class="stack"><thead><tr>${h.map(x => `<th>${x}</th>`).join('')}</tr></thead><tbody>${rows.map(r => `<tr>${r.map((c, i) => `<td data-l="${h[i]}">${i === 0 ? `<b>${esc(c)}</b>` : esc(c)}</td>`).join('')}</tr>`).join('')}</tbody></table>`;
+    return `<div class="head"><span class="small">Route Tree</span><h1>${esc(rtViewName(k))}</h1><p>Coaching rules for every ${esc(tt.name.toLowerCase().replace(/s$/, ''))} route.</p></div>
+    <section class="stack16"><h2>Key Terms</h2><div class="card"><dl class="rtdl">${R.terms.map(([a, b]) => `<dt>${esc(a)}</dt><dd>${esc(b)}</dd>`).join('')}</dl></div></section>
+    ${R.release.length ? `<section class="stack16"><h2>Slot Release Rules</h2><div class="card"><ul class="rtlist">${R.release.map(x => `<li>${esc(x)}</li>`).join('')}</ul></div></section>` : ''}
+    <section class="stack16"><h2>Break Mechanics</h2><div class="card">${table(['Break', 'Routes', 'Technique'], R.breaks)}</div></section>
+    <section class="stack16"><h2>Leverage Cheat Sheet</h2><div class="card">${table(['Defender', 'Attack With', 'Why'], R.leverage)}</div></section>
+    <section class="stack16"><h2>Non-Negotiables</h2><div class="card"><ul class="rtlist">${R.musts.map(x => `<li>${esc(x)}</li>`).join('')}</ul></div></section>
+    <div class="actionbar"><button class="btn main" data-go="rt-${tt.key}">Back to the Route Tree</button></div>`;
+  }
+  const r = RT.byId[k]; if (!r) return '';
+  const list = RT.trees[r.tree].routes, i = list.indexOf(r), prev = list[i - 1], next = list[i + 1];
+  return `<div class="head"><span class="small">${esc(RT.trees[r.tree].name)} · ${LEVELS[r.level]}</span><h1>${esc(rtLabel(r))}</h1><p>${esc(r.tag)}</p></div>
+  <div class="rtgrid"><div class="card"><div class="rtroute"><img src="${esc(rtImg(r.img))}" alt="${esc(rtLabel(r))} route diagram" width="378" height="400"></div><p class="small">Shown aligned on the right. Flip everything for the left.</p></div>
+    <div class="card"><h2>Run It</h2><ol class="rtlist">${r.steps.map(x => `<li>${esc(x)}</li>`).join('')}</ol>
+      <dl class="rtdl"><dt>Depth</dt><dd>${esc(r.depth)}</dd><dt>Break</dt><dd>${esc(r.brk)}</dd><dt>Stem</dt><dd>${esc(r.stem)}</dd><dt>Release</dt><dd>${esc(r.release)}</dd><dt>Leverage</dt><dd>${esc(r.leverage)}</dd></dl></div></div>
+  ${filmCardHTML(routeFilmKey(r.id), true)}
+  <div class="actionbar">${prev ? `<button class="btn" data-go="rt-${prev.id}">Previous</button>` : ''}${next ? `<button class="btn main" data-go="rt-${next.id}">Next: ${esc(rtLabel(next))}</button>` : `<button class="btn main" data-go="rt-${r.tree}">Back to the Route Tree</button>`}</div>`;
+}
+/* Route tree reps: depth, break, break technique and leverage questions drawn straight from the route tree. */
+function routeReps(treeKey, n) {
+  const t = RT && RT.trees[treeKey]; if (!t) return [];
+  const R = t.rules, byLabel = new Map(t.routes.map(r => [rtLabel(r).toLowerCase(), r]));
+  const named = s => s.split(/,\s*/).map(x => byLabel.get(x.trim().toLowerCase())).filter(Boolean);
+  const qs = [];
+  const four = (answer, pool) => { const others = shuffle([...new Set(pool.filter(x => x && x !== answer))]).slice(0, 3); return others.length < 2 ? null : shuffle([answer, ...others]).map(x => ({ id: x, t: x })); };
+  for (const r of t.routes) {
+    let c = four(r.depth, t.routes.map(x => x.depth));
+    if (c) qs.push({ kind: 'route', route: r, ctx: `${t.name} · ${LEVELS[r.level]}`, q: `${rtLabel(r)}. What is the depth?`, choices: c, answer: r.depth, explain: `${rtLabel(r)}: ${r.depth}. Break: ${r.brk}.` });
+    c = four(r.brk, t.routes.map(x => x.brk));
+    if (c) qs.push({ kind: 'route', route: r, ctx: `${t.name} · ${LEVELS[r.level]}`, q: `${rtLabel(r)}. Where does it break?`, choices: c, answer: r.brk, explain: `${rtLabel(r)}: ${r.brk}.` });
+    const b = R.breaks.find(row => named(row[1]).includes(r));
+    if (b) { c = four(b[0], R.breaks.map(x => x[0])); if (c) qs.push({ kind: 'route', route: r, ctx: `${t.name} · Break Mechanics`, q: `${rtLabel(r)}. Which break technique?`, choices: c, answer: b[0], explain: `${b[0]}: ${b[2]}` }); }
+  }
+  for (const row of R.leverage) {
+    const good = named(row[1]); if (!good.length) continue;
+    const bad = t.routes.filter(r => !good.includes(r));
+    for (const g of good) {
+      const c = four(rtLabel(g), bad.map(rtLabel)); if (!c) continue;
+      qs.push({ kind: 'route', route: g, ctx: `${t.name} · Leverage`, title: 'Leverage', q: `${row[0]}. Which of these routes attacks it?`, choices: c, answer: rtLabel(g), explain: `${row[0]}: ${row[1]}. ${row[2]}` });
+    }
+  }
+  /* Spread the questions over as many routes as possible. */
+  const out = [], seen = new Set();
+  for (const q of shuffle(qs)) { if (out.length >= n) break; if (!seen.has(q.route.id)) { out.push(q); seen.add(q.route.id); } }
+  for (const q of shuffle(qs)) { if (out.length >= n) break; if (!out.includes(q)) out.push(q); }
+  return out;
+}
+
 let BOOK = null, bookErr = null, bookQ = '', bookGroup = '';
 function loadBook() {
   if (!CFG.book || BOOK) return;
@@ -732,14 +822,15 @@ function startReps(mode, pos, n, film) {
 function repsSetupView() {
   const book = !!(CFG.book && BOOK);
   const mode = (REPS && REPS.mode) || 'lib', pos = (REPS && REPS.pos) || 'Z', n = (REPS && REPS.n) || 10;
-  const nFilm = mode === 'book' ? (BOOK ? BOOK.plays.filter(p => clipsOf(bookFilmKey(p.id)).some(repReady)).length : 0) : filmPlays().length;
+  const nFilm = mode === 'route' ? 0 : mode === 'book' ? (BOOK ? BOOK.plays.filter(p => clipsOf(bookFilmKey(p.id)).some(repReady)).length : 0) : filmPlays().length;
   const useFilm = nFilm > 0 && !(REPS && REPS.film === false);
   const grp = (label, keys) => `<optgroup label="${label}">${keys.map(k => `<option value="${k}" ${k === pos ? 'selected' : ''}>${esc(posName(k))}</option>`).join('')}</optgroup>`;
-  const last = Object.entries(S.reps || {}).map(([k, v]) => `<li>${esc(k.startsWith('book') ? 'HHS Assignments' : posName(k.split(':')[1]))}: ${v.score} of ${v.total} on ${esc(v.date)}</li>`).join('');
+  const last = Object.entries(S.reps || {}).map(([k, v]) => `<li>${esc(k.startsWith('book') ? 'HHS Assignments' : k.startsWith('route:') ? modeName('route', k.slice(6)) : posName(k.split(':')[1]))}: ${v.score} of ${v.total} on ${esc(v.date)}</li>`).join('');
   return `<div class="head"><span class="small">Plays</span><h1>Virtual Reps</h1><p>A walk-through without 22 people on the field. Pick a position, answer your assignment before the snap, then watch the play run.</p></div>
   <div class="card fields">
-    ${book ? `<div class="f"><span class="lbl" id="rmLbl">What to Rep</span><div class="seg" role="group" aria-labelledby="rmLbl"><button data-rmode="lib" aria-pressed="${mode === 'lib'}">Library Plays</button><button data-rmode="book" aria-pressed="${mode === 'book'}">HHS Assignments</button></div></div>` : ''}
-    <div class="f" ${mode === 'book' ? 'hidden' : ''}><label for="rPos">Position</label><select id="rPos">${grp('Quarterback', ['Q'])}${grp('Receivers', ['X', 'Z', 'Y', 'S', 'W', 'U'])}${grp('Backs', ['H', 'F'])}${grp('Line', OL_KEYS)}</select></div>
+    ${book ? `<div class="f"><span class="lbl" id="rmLbl">What to Rep</span><div class="seg" role="group" aria-labelledby="rmLbl"><button data-rmode="lib" aria-pressed="${mode === 'lib'}">Library Plays</button><button data-rmode="book" aria-pressed="${mode === 'book'}">HHS Assignments</button>${RT ? `<button data-rmode="route" aria-pressed="${mode === 'route'}">Route Tree</button>` : ''}</div></div>` : ''}
+    ${mode === 'route' ? `<div class="f"><label for="rTree">Receivers</label><select id="rTree">${['split', 'slot'].filter(k => RT && RT.trees[k]).map(k => `<option value="${k}" ${k === ((REPS && REPS.tree) || 'split') ? 'selected' : ''}>${esc(RT.trees[k].name)}</option>`).join('')}</select><p class="small">Questions on depth, breaks, break technique and leverage, straight from the route tree.</p></div>` : ''}
+    <div class="f" ${mode !== 'lib' ? 'hidden' : ''}><label for="rPos">Position</label><select id="rPos">${grp('Quarterback', ['Q'])}${grp('Receivers', ['X', 'Z', 'Y', 'S', 'W', 'U'])}${grp('Backs', ['H', 'F'])}${grp('Line', OL_KEYS)}</select></div>
     ${nFilm ? `<div class="f"><span class="lbl" id="rfLbl">Film</span><div class="seg" role="group" aria-labelledby="rfLbl"><button data-rfilm="1" aria-pressed="${useFilm}">Use Film</button><button data-rfilm="0" aria-pressed="${!useFilm}">Diagrams Only</button></div><p class="small">${nFilm} ${mode === 'book' ? (nFilm === 1 ? 'page has' : 'pages have') : (nFilm === 1 ? 'play has' : 'plays have')} film ready for reps. Film reps come first, then diagram reps fill the rest.${filmMode() !== 'all' ? ' Film opens in a new tab from this view.' : ''}</p></div>` : ''}
     <div class="f"><label for="rN">Number of Reps</label><select id="rN">${[5, 10, 20].map(k => `<option ${k === n ? 'selected' : ''}>${k}</option>`).join('')}</select></div>
     ${REPS && REPS.err ? `<p class="err">${esc(REPS.err)}</p>` : ''}
@@ -751,13 +842,13 @@ function repView() {
   const R = REPS, rep = R.list[R.i], done = R.answer !== null;
   const ok = done && R.answer === rep.answer;
   const nar = window.innerWidth < 600;
-  const field = rep.kind === 'book' ? `<div class="bookimg"><img src="${esc(bookImg(rep.page))}" alt="${esc(rep.page.title)} diagram" width="1241" height="702"></div>` : `<div class="fieldwrap" id="fw" ${nar ? 'style="aspect-ratio:47/28.5"' : ''}>${repSVG(rep, done, nar)}</div>`;
+  const field = rep.kind === 'route' ? (done ? `<div class="rtroute rtrep"><img src="${esc(rtImg(rep.route.img))}" alt="${esc(rtLabel(rep.route))} route diagram" width="378" height="400"></div>` : '') : rep.kind === 'book' ? `<div class="bookimg"><img src="${esc(bookImg(rep.page))}" alt="${esc(rep.page.title)} diagram" width="1241" height="702"></div>` : `<div class="fieldwrap" id="fw" ${nar ? 'style="aspect-ratio:47/28.5"' : ''}>${repSVG(rep, done, nar)}</div>`;
   const choices = rep.kind === 'tap'
     ? `<p class="small">${done ? '' : 'Tap a defender on the field. Keyboard: Tab to a defender, then press Enter.'}</p>`
     : `<div class="choices" role="group" aria-label="Answers">${rep.choices.map((c, i) => { const st = !done ? '' : c.id === rep.answer ? 'right' : c.id === R.answer ? 'wrong' : ''; return `<button class="choice ${st}" data-ans="${esc(c.id)}" ${done ? 'disabled' : ''}><span class="key">${i + 1}</span><span class="verbatim">${esc(c.t)}</span>${st === 'right' ? '<span class="ansmark">Correct Answer</span>' : st === 'wrong' ? '<span class="ansmark">Your Answer</span>' : ''}</button>`; }).join('')}</div>`;
   const fc = rep.film;
   const filmHTML = !fc ? '' : `<div class="repfilm"><span class="lbl">${done ? 'After the Snap' : 'Before the Snap'}</span>${filmPlayer(fc, done ? { from: fc.n, to: fc.e != null ? fc.e : fc.n + 10, autoplay: true, title: 'After the snap' } : { from: fc.s, to: fc.n, autoplay: true, title: 'Before the snap' })}<p class="small">${done ? 'Watch the play finish.' : `Watch the look. The film stops at the snap${filmMode() === 'all' && filmSrc(fc.u).kind !== 'link' ? '' : ` (${fmtTime(fc.n)}), so pause it there`}, then answer.`}</p></div>`;
-  return `<div class="head"><span class="small">Virtual Reps · Rep ${R.i + 1} of ${R.list.length} · ${plural(R.correct, 'Correct Answer', 'Correct Answers')}</span><h1>${esc(rep.kind === 'book' ? rep.page.title : playL(rep.c.play))}</h1><p class="small">${esc(rep.ctx)}${rep.kind !== 'book' ? ` · You are the ${esc(posName(R.pos))}, ringed in yellow` : ''}</p></div>
+  return `<div class="head"><span class="small">Virtual Reps · Rep ${R.i + 1} of ${R.list.length} · ${plural(R.correct, 'Correct Answer', 'Correct Answers')}</span><h1>${esc(rep.kind === 'route' ? 'Route Tree' : rep.kind === 'book' ? rep.page.title : playL(rep.c.play))}</h1><p class="small">${esc(rep.ctx)}${rep.kind !== 'book' && rep.kind !== 'route' ? ` · You are the ${esc(posName(R.pos))}, ringed in yellow` : ''}</p></div>
   <div class="card">${filmHTML}${field}
     <p class="repq"><b>${esc(rep.q)}</b></p>${choices}
     <div aria-live="polite">${done ? `<p class="${ok ? 'okmsg' : 'err'}">${ok ? 'Correct.' : 'Not quite.'} ${esc(rep.explain)}</p>` : ''}</div>
@@ -780,7 +871,7 @@ function repSVG(rep, done, nar) {
 }
 function repsResultView() {
   const R = REPS, pct = Math.round(R.correct / R.list.length * 100);
-  return `<div class="head"><span class="small">Virtual Reps</span><h1>Rep Report</h1><p>${esc(R.mode === 'book' ? 'HHS Assignments' : posName(R.pos))}</p></div>
+  return `<div class="head"><span class="small">Virtual Reps</span><h1>Rep Report</h1><p>${esc(modeName(R.mode, R.pos))}</p></div>
   <div class="card"><div class="score"><span class="big">${R.correct} of ${R.list.length}</span><span class="small">${pct}% Correct</span></div>
   ${!(TEAM.db && TEAM.uid) ? `<div class="sendcoach"><h2>Send to Your Coach</h2><p class="small">Your coach can\u2019t see these results from here, so send them yourself.</p><div class="f"><label for="pName">Your Name</label><input type="text" id="pName" autocomplete="name" value="${esc(S.playerName || '')}" maxlength="60"></div><div class="row"><a class="btn" id="mailCoach" href="${esc(mailHref(R))}">Email Results</a><button class="btn" id="copyRes">Copy Results</button></div><div id="sendMsg" aria-live="polite"></div></div>` : ''}
   ${R.saveMsg ? (R.saveMsg === 'ok' ? '<p class="okmsg">Saved to the team results.</p>' : `<p class="${R.saveMsg.startsWith('Saving') ? 'small' : 'err'}">${esc(R.saveMsg)}</p>`) : ''}
@@ -789,7 +880,7 @@ function repsResultView() {
 }
 function resultsText(R) {
   const who = (S.playerName || '').trim() || 'A player';
-  const what = R.mode === 'book' ? 'HHS Assignments' : posName(R.pos);
+  const what = modeName(R.mode, R.pos);
   const lines = [`${who}: Virtual Reps, ${what}`, `Score: ${R.correct} of ${R.list.length} (${Math.round(R.correct / R.list.length * 100)}%) on ${new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}`];
   if (R.missed.length) { lines.push('', 'Missed:'); R.missed.forEach(m => lines.push(`- ${m.play}: ${m.q} Answered ${m.yours}, correct is ${m.right}.`)); }
   return lines.join('\n');
@@ -807,9 +898,9 @@ function answerRep(id) {
   R.answer = id;
   const label = x => rep.kind === 'tap' ? ((rep.r.def.find(d => d.id === x) || {}).label || 'No Answer') : ((rep.choices.find(c => c.id === x) || {}).t || 'No Answer');
   if (id === rep.answer) R.correct++;
-  else R.missed.push({ play: rep.kind === 'book' ? rep.page.title : playL(rep.c.play), q: rep.q.replace(/^[^.]*\.\s*/, ''), yours: id === '__skip' ? 'Skipped' : label(id), right: label(rep.answer) });
+  else R.missed.push({ play: rep.kind === 'route' ? (rep.title || rtLabel(rep.route)) : rep.kind === 'book' ? rep.page.title : playL(rep.c.play), q: rep.q.replace(/^[^.]*\.\s*/, ''), yours: id === '__skip' ? 'Skipped' : label(id), right: label(rep.answer) });
   render();
-  if (rep.kind !== 'book' && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
+  if (rep.kind !== 'book' && rep.kind !== 'route' && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
     stopAnim(); const sim = new E.Sim(rep.r); const asg = $('#asg'); if (asg) asg.setAttribute('opacity', '.35');
     let last = performance.now(); anim = { raf: 0 };
     const tick = now => { let dt = Math.min(0.05, (now - last) / 1000); last = now; while (dt > 0) { const st = Math.min(dt, 1 / 60); sim.step(st); dt -= st; } drawSim(sim); if (sim.done) { anim = null; return; } anim.raf = requestAnimationFrame(tick); };
@@ -821,7 +912,7 @@ function nextRep() {
   const R = REPS; R.i++; R.answer = null; stopAnim();
   if (R.i >= R.list.length) {
     S.reps = S.reps || {};
-    S.reps[R.mode === 'book' ? 'book' : 'lib:' + R.pos] = { score: R.correct, total: R.list.length, date: new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric' }) };
+    S.reps[R.mode === 'book' ? 'book' : R.mode === 'route' ? 'route:' + R.pos : 'lib:' + R.pos] = { score: R.correct, total: R.list.length, date: new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric' }) };
     save();
     if (CFG.teamResults) { R.saveMsg = 'Saving to the team results.'; saveTeamRep(R).then(m => { R.saveMsg = m; if (view === 'reps' && REPS === R) render(); }); }
   }
@@ -832,13 +923,14 @@ document.addEventListener('click', e => {
   const t = e.target.closest('button,[data-def]'); if (!t) return;
   if (t.dataset.rmode) { REPS = { ...(REPS || {}), mode: t.dataset.rmode, list: [], err: null }; render(); return; }
   if (t.dataset.rfilm) { REPS = { ...(REPS || {}), film: t.dataset.rfilm === '1', list: [], err: null }; render(); return; }
+  if (t.id === 'startReps' && REPS && REPS.mode === 'route') { const tree = $('#rTree').value, n = +$('#rN').value, list = routeReps(tree, n); REPS = { mode: 'route', tree, pos: tree, n, list, i: 0, correct: 0, answer: null, missed: [], err: list.length ? null : 'The route tree did not load yet. Try again in a moment.' }; render(); return; }
   if (t.id === 'startReps') { const mode = (REPS && REPS.mode) || 'lib', f = $('[data-rfilm="1"]'); startReps(mode, $('#rPos') ? $('#rPos').value : 'Z', +$('#rN').value, !!(f && f.getAttribute('aria-pressed') === 'true')); return; }
   if (t.dataset.ans !== undefined) { answerRep(t.dataset.ans); return; }
   if (t.dataset.def) { answerRep(t.dataset.def); return; }
   if (t.id === 'nextRep') nextRep();
   if (t.id === 'skipRep') { answerRep('__skip'); }
-  if (t.id === 'quitReps' || t.id === 'repsSetup') { stopAnim(); REPS = { mode: REPS.mode, pos: REPS.pos, n: REPS.n, film: REPS.film, list: [] }; render(); }
-  if (t.id === 'repsAgain') startReps(REPS.mode, REPS.pos, REPS.n, REPS.film);
+  if (t.id === 'quitReps' || t.id === 'repsSetup') { stopAnim(); REPS = { mode: REPS.mode, pos: REPS.pos, tree: REPS.tree, n: REPS.n, film: REPS.film, list: [] }; render(); }
+  if (t.id === 'repsAgain') { if (REPS.mode === 'route') { const list = routeReps(REPS.tree, REPS.n); REPS = { ...REPS, list, i: 0, correct: 0, answer: null, missed: [] }; render(); } else startReps(REPS.mode, REPS.pos, REPS.n, REPS.film); }
 });
 document.addEventListener('input', e => {
   if (e.target.id !== 'pName' || !REPS) return;
@@ -873,7 +965,7 @@ async function saveTeamRep(R) {
     const ref = TEAM.db.doc('reps/' + TEAM.uid);
     const snap = await ref.get();
     const prev = snap.exists ? snap.data() : {};
-    const sessions = [{ at: Date.now(), mode: R.mode, pos: R.mode === 'book' ? 'book' : R.pos, score: R.correct, total: R.list.length, missed: R.missed.slice(0, 10).map(m => ({ play: m.play, q: m.q })) }, ...(Array.isArray(prev.sessions) ? prev.sessions : [])].slice(0, 30);
+    const sessions = [{ at: Date.now(), mode: R.mode, pos: R.mode === 'book' ? 'book' : R.mode === 'route' ? 'route-' + R.pos : R.pos, score: R.correct, total: R.list.length, missed: R.missed.slice(0, 10).map(m => ({ play: m.play, q: m.q })) }, ...(Array.isArray(prev.sessions) ? prev.sessions : [])].slice(0, 30);
     await ref.set({ sessions, updatedAt: Date.now() });
     return 'ok';
   } catch (e) {
@@ -891,7 +983,8 @@ function watchTeam() {
   if (TEAM.coach) TEAM.unsub = TEAM.db.collection('reps').onSnapshot(snap => { if (!snap.metadata.fromCache) { done(); TEAM.err = null; } TEAM.docs = snap.docs.map(d => ({ id: d.id, ...d.data() })); drawTeam(); }, fail);
   else TEAM.unsub = TEAM.db.doc('reps/' + TEAM.uid).onSnapshot(snap => { if (!snap.metadata.fromCache) { done(); TEAM.err = null; } TEAM.docs = snap.exists ? [{ id: snap.id, ...snap.data() }] : []; drawTeam(); }, fail);
 }
-const sessName = x => x.pos === 'book' ? 'HHS Assignments' : posName(x.pos);
+const sessName = x => x.pos === 'book' ? 'HHS Assignments' : /^route-/.test(x.pos) ? modeName('route', x.pos.slice(6)) : posName(x.pos);
+function modeName(mode, pos) { return mode === 'book' ? 'HHS Assignments' : mode === 'route' ? `Route Tree: ${RT && RT.trees[pos] ? RT.trees[pos].name : pos === 'slot' ? 'Slot Receivers' : 'Split Receivers'}` : posName(pos); }
 const fmtDate = t => new Date(t).toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
 async function drawTeam() {
   const el = $('#teamBody'); if (!el || view !== 'results') return;
@@ -1382,6 +1475,7 @@ document.addEventListener('change', e => {
 
 const start = location.hash.slice(1);
 loadBook();
+loadRoutes();
 loadTeamFilm();
 initTeam();
 go(validView(start) ? start : 'team', false);

@@ -1,5 +1,5 @@
 // Living Playbook offline cache. The version changes whenever any file changes.
-const CACHE = 'living-playbook-16d6e70d49';
+const CACHE = 'living-playbook-7d664043db';
 const FILES = [
   './',
   'index.html',
